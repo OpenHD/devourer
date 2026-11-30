@@ -2,7 +2,8 @@
 
 Deep per-generation facts for this subtree, loaded alongside the root
 CLAUDE.md. Chips: rtl8822c (RTL8812CU/8822CU, chip-id `0x13`) and rtl8822e
-(RTL8812EU/8822EU, chip-id `0x17`).
+(RTL8812EU/8822EU, chip-id `0x17`); the RTL8822CE (PCIe, `10ec:c822`) rides
+the rtl8822c path through `PcieTransport` (see **PCIe** below).
 
 ## HAL layout
 
@@ -21,7 +22,47 @@ narrowband dividers, RF18 encoding), strategy interfaces `Jaguar3Calibration`
   antenna. It also drains C2H, so TX-only sessions still see `tx.report`.
   Opt-out: `tuning.j3_runtime_thread = false` (`DEVOURER_J3_RUNTIME=0`), for
   a host that owns bulk-IN itself. A TX-only session then gets no
-  `tx.report`, no `pwr_track` and no coex/FW heartbeats.
+  `tx.report`, no `pwr_track` and no coex/FW heartbeats. On PCIe the thread
+  keeps only the heartbeat cadence: there is no single-shot bulk read, the
+  BD ring is the one RX path and only `StartRxLoop` drains it — so a
+  TX-only PCIe session sees no `tx.report` (run `DEVOURER_TX_WITH_RX=thread`
+  for those, as on J1/J2).
+- **PCIe (RTL8822CE)**: the 8822C's PCIe ring register map and BD geometry
+  are the 8821C's, so `PcieDma88xx` carries it unchanged and the port is
+  HAL gates keyed on `is_usb()` (rtw88 v6.12 `rtw8822c.c`/`pci.c` are the
+  reference; the vendor drop ships no 8822CE PCIe HAL): `hci_setup()` right
+  before `pre_init_system_cfg` (the power sequence resets the TRX DMA, the
+  DLFW rsvd-page path needs the BCN ring); `kPwrOn/Off8822cPcie` tables
+  (PCI rows: `0x75[0]` toggled around the `0x06[1]` poll, `0x74[5]`,
+  `0x71[4]`, the `0x62/0x61` dance; off: `0x92=0x20`, `0x93=0x04`,
+  `0x05[2]`) with the `PFM_WOWL` poll-retry; `0x74[8]` + `0x75[0]` pre-set
+  instead of the USB-page `0xFE5B` write; no `init_usb_cfg`, no
+  `BLK_DESC_NUM`; MGQ → EXQ with 64 extra-queue pages (64/64/64/64/1);
+  `pcie_link_cfg` = DBI `CLKDLY_CTRL(0x725)=0` before the first power-on
+  (rtw88's probe-time link cfg; the 8822C has no MDIO PHY table) and
+  `pcie_intf_cfg` = cut≥D `HCI_MIX_CFG[26]` once the chip version is read; EFUSE MAC at logical `0x120`
+  (`rtw8822ce_efuse`) vs `0x157` on USB. The data send path is unchanged:
+  QSEL 0x12 routes to the MGMT ring. Completion timeout stays enabled (rtw88
+  disables it on the 8821C only). Measured on one z890p unit (cut D, RFE 1)
+  vs a USB RTL8812AU witness, 6M, 10,000 frames/cell
+  (`tests/pcie_8822ce_onair.sh`): ch36 usb→pcie 99.1%, pcie→usb 99.8%; ch6
+  89.0% / 85.6%. FastRetune hop over 36/40/44 (and 1/6/11) with the witness
+  parked on each channel in turn delivers 33.4 / 33.4 / 32.8% (31.9 / 29.0 /
+  30.9%) — the one-third split a three-channel hop should give, so the hop
+  lands and returns on every channel; `tests/pcie_rx_smoke.py` 858/949
+  ambient beacons on ch6/ch36, 0 CRC fails; `tests/pcie_teardown_asan.sh`
+  RX and TX sessions exit clean, 0 DMAR faults. One pair, one rate, one
+  unit: no throughput bench, and the ch6 figures sit under the 90% the
+  acceptance criterion names — both directions drop the same ~10 points
+  from ch36, the witness-TX one included, so that is the busy 2.4 GHz
+  channel, not the card. The USB Jaguar3 path after the `is_usb()` gates
+  was checked on the main bench's RTL8812EU as devourer RX DUT (8934 hits
+  vs an 8822BU TX, ch36); that module cannot serve as the USB TX side
+  (first frame airs, then the bus drops — identical on master). The card logs AER correctable
+  replay-timer timeouts in bursts of 10 every 5 s whenever powered — the
+  same under rtw88 with the interface down, zero on the idle vfio-held link —
+  so it is a board/link property, not a bring-up regression; the harness
+  brackets it per cell (`aer_delta`).
 - **5/10 MHz narrowband**: the re-clock lives in the `0x9b0`/`0x9b4`
   dividers (vs the `0x8ac` block the Jaguar1/2 chips share). 80 MHz works,
   incl. a 40-in-80 frame via TX-descriptor DATA_SC. See `docs/narrowband.md`.
@@ -88,6 +129,16 @@ narrowband dividers, RF18 encoding), strategy interfaces `Jaguar3Calibration`
   aggregated path (`DEVOURER_TX_BATCH=4` + `DEVOURER_TX_USB_AGG=4`) and
   A-MPDU over QoS data ran with 0 failed. Unmeasured: 1-, 2- and 4-endpoint
   parts.
+- **AC lifetime and BE fast retry** (`DeviceConfig::Tx::ac_lifetime_us`,
+  `be_fast_retry`, `src/AcTxQueue.h`) are applied in `InitWrite` on both
+  parts. DATA already rides BE here with three bulk-OUT endpoints
+  (`TxQueueMap.h`), so `data_on_be` adds nothing. Measured 2026-11-22, one
+  unit each sending to an MT7612U, ch 100, near field, against stock master.
+  A peer that never ACKs (500 fps of 1400 B at MCS4, retry 16): delivered
+  age max 7.4 s (8812EU) and 7.0 s (8812CU) stock and still growing, 68.7 /
+  68.8 ms at `ac_lifetime_us=68000`, 20.9 / 20.8 ms at 20000. Saturated MCS2
+  steady state: 8812EU 13.6 Mbit/s stock against 12.0-12.3 with the knobs,
+  8812CU 11.6-12.2 against 10.6-10.9.
 
 ## Bring-up cost and the pipelined register writes
 
@@ -203,3 +254,51 @@ In a **TX session** with a 300 ms quiet window the counters are alive (clean
 0/0/0, carrier `clm` 5 / `fa` 1118 / `cca` 1122) — on the same 8812CU and code
 path that previously read *inert* with 4–20 ms windows, so window length rather
 than generation is the live variable in that older result.
+
+## Busy-airtime NHM (`ArmNhmBusy` / `ReadNhmBusy`)
+
+The contract is at `IRtlRadio::ArmNhmBusy` and `NhmBusy` (`src/RxSense.h`).
+This die's recipe: cfg 0x3 (inc_cca ON so 802.11 frames count, inc_tx OFF),
+levels fixed to `nf::kNhmAbsThDbm`, composed as full dwords in
+`NhmBusyMath.h` from one read of `0x1e40`/`0x1e5c`/`0x1e60` and written as
+plain 32-bit writes; result in `0x2d40..0x2d4c`. On-air numbers and the
+comparison with CLM / `fa_ofdm` / `nhm_env`: `docs/rx-spectrum-sensing.md`
+"Busy airtime above a fixed level".
+
+- **Recipe cache.** Holds the composed `0x1e40`/`0x1e60` dwords, which the
+  CLM busy window shares; cleared by `with_ccx` (a CLM arm), by
+  `GetRxEnergy(with_nhm)` — including via `GetRxQuality()` —, by
+  `SetMonitorChannel`, `FastSetBandwidth`, `Stop`, `Init` and `InitWrite`.
+  It survives `FastRetune` (the hop does not touch `0x1e40`/`0x1e60`), but a
+  window armed before the hop reads back invalid rather than as a blend of
+  two channels. `Stop` does not clear `_brought_up`, so an arm issued after
+  it still succeeds — the residual described at `IRadio::ArmChannelBusy`.
+  The cache and the armed flag are guarded by `busy_window_mutex()`.
+- **The tick follows the baseband clock**: 4 us at 20 MHz and wider, 8 us at
+  10 MHz, 16 us at 5 MHz (`phydm_nhm_set` shifts its period the same way).
+  The arm converts the caller's microseconds with the live width
+  (`nhm_period_for_us`) and returns what it armed; a 4 us period at 10/5 MHz
+  ran 2×/4× long and every window read not-ready. `FastSetBandwidth` drops
+  the cache, since the period it holds is in the old tick.
+- **The FA/CCA counter reset does not touch it.** phydm's "reset all
+  counter" (`0x1eb4[25]`, pulsed by `GetRxEnergy` and the coex thread's ~2 s
+  `fa_stats` tick) leaves an in-flight window intact. Measured on one
+  8812EU, 5 GHz ch 144, against a 100/100 ms square-wave jam with 200 ms
+  windows: windows pulsed 150 ms in read 48.3 % busy, sd 0.4 over 200 —
+  identical to unpulsed ones (sd 0.5) — where 50 ms windows on the same jam
+  spread 0–97 % (sd 39.5), so a window cleared to its last 50 ms could not
+  have hidden. One unit, one channel; 2.4 GHz and the 8822C not checked.
+- **It spoils an armed CLM window** through the same `busy_window_note_nhm_read`
+  `GetRxEnergy(with_nhm)` uses (see "CCX energy sensing" above for why this
+  map destroys rather than biases the window).
+- **One full bucket is ambiguous.** An absolute-threshold NHM window on two
+  8812EU units sometimes binned a stuck BB power estimate — 241-255 of 255
+  samples in one bucket near -85 dBm, for seconds after bring-up and most of
+  a 2.4 GHz session — and a constant-envelope emitter (analog FM video)
+  produces the same shape, measured on 5 GHz. `ReadNhmBusy` rejects neither;
+  a caller that filters on the peak bucket loses that emitter. A third
+  8812EU did not reproduce the stuck estimate in one 24 s ch 6 run (0 of 46
+  windows).
+- **The estimator floor moves with IGI.** At IGI 0x35 (the 40/80 MHz
+  `wide_tx_igi_floor`) a quiet channel reads in the -86…-83 dBm bucket instead
+  of -98…-89, so edges below about -86 dBm carry no information there.

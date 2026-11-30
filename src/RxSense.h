@@ -82,8 +82,12 @@ struct RxEnergy {
    * when the caller asked for NHM (GetRxEnergy(with_nhm=true)). */
   bool valid_clm = false;
   uint8_t clm_ratio_pct = 0;  /* 0..100 busy airtime */
-  uint16_t clm_result = 0;    /* raw busy ticks, 4 us each */
-  uint16_t clm_period = 0;    /* window length in the same 4 us ticks */
+  uint16_t clm_result = 0;    /* raw busy ticks, ccx_tick_us each */
+  uint16_t clm_period = 0;    /* window length in the same ticks */
+  /* One CCX tick in microseconds for this read's clm_/nhm_duration counts:
+   * 4 at 20 MHz and wider, 8 at 10 MHz, 16 at 5 MHz (the engine counts in
+   * baseband-clock ticks — devourer::ccx_tick_shift, NhmReader.h). */
+  uint8_t ccx_tick_us = 4;
 
   /* Active/frame-free ABSOLUTE noise floor (dBm) — the vendor idle-noise
    * monitor, distinct from the passive rssi-snr floor in RxQuality. Heavy
@@ -93,6 +97,29 @@ struct RxEnergy {
    * Jaguar3 and others leave it invalid (no vendor path). */
   bool valid_noise_floor = false;
   int8_t abs_noise_floor_dbm = 0;
+};
+
+/* One busy-airtime NHM window (IRtlRadio::ArmNhmBusy / ReadNhmBusy):
+ * 12 buckets over the absolute dBm table nf::kNhmAbsThDbm (NoiseFloorMath.h),
+ * counted with CCA-busy samples INCLUDED and our own TX EXCLUDED. The share
+ * of the buckets from nf::nhm_abs_bucket_from(dbm) up is the share of
+ * samples whose power estimate lay above that level: an amplitude
+ * distribution, which equals the airtime above `dbm` only when the emitter
+ * sits well clear of that edge. A continuous noise-like emitter spreads over
+ * about two buckets, so one straddling the edge reads a fraction while it is
+ * on all the time; the histogram's shift against a quiet baseline is the
+ * more robust reading. A single-bucket histogram is not evidence of a frozen
+ * power estimate here: a constant-envelope emitter (analog FM video) fills
+ * one bucket too. Both: src/jaguar3/CLAUDE.md "Busy-airtime NHM". */
+struct NhmBusy {
+  bool valid = false;        /* the window's ready bit was set */
+  uint8_t buckets[12] = {};  /* share of 255 samples; 11 thresholds -> 12 buckets */
+  /* Measured window and the period of the most recent arm on this device,
+   * both in engine ticks (4/8/16 us at 20+/10/5 MHz — ArmNhmBusy). A caller
+   * whose own arm returned a different window knows the result is someone
+   * else's. */
+  uint16_t duration = 0;
+  uint16_t period = 0;
 };
 
 namespace devourer {
@@ -155,7 +182,7 @@ struct ChannelBusy {
   BusySource source = BusySource::None;
 
   /* The window the reading spans, in microseconds. Realtek: the CLM period
-   * (clm_period * 4 us, a HARDWARE window, ~2 ms at the default). MediaTek:
+   * (clm_period * ccx_tick_us, a HARDWARE window, ~2 ms at the default). MediaTek:
    * the HOST-measured interval since the previous call, i.e. as long as the
    * caller's own cadence. A consumer rejecting a too-short dwell reads this
    * rather than its own clock. 0 = unknown (the first call on the MediaTek
@@ -227,7 +254,7 @@ inline ChannelBusy busy_from_rx_energy(const RxEnergy &e) {
   b.source = BusySource::Clm;
   b.valid_busy = true;
   b.busy_pct = e.clm_ratio_pct > 100 ? 100 : e.clm_ratio_pct;
-  b.window_us = static_cast<uint32_t>(e.clm_period) * 4u; /* ticks are 4 us */
+  b.window_us = static_cast<uint32_t>(e.clm_period) * e.ccx_tick_us;
   if (e.valid_nhm) {
     b.valid_energy = true;
     b.energy_pct =

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -19,8 +20,9 @@ namespace devourer::cell {
 
 /* --- Phase planning (the CU): where a JOINING DU's TBTT goes. ---
  *
- * The DUs already running keep their phases (re-phasing a live cell would
- * move every UE's clock); a new one gets the phase that best fits them:
+ * The DUs already running keep their phases (moving one moves every UE's
+ * clock: the CU does it only on a large enough gain, RAN_REPHASE and
+ * ChannelSwitch.h v2); a new one gets the phase that best fits them:
  *   - another channel: its UEs and the other's must be able to MEASURE each
  *     other — for every capacity position of each cell, a gap for the
  *     other's beacon (gap_window) clear of that position's slots;
@@ -32,7 +34,11 @@ namespace devourer::cell {
  * beacons do not recur at one offset of the joining grid.
  * Each pair scores up to 2 (both directions / both spans); the plan takes
  * the best total over a `step_us` grid and, of the best, the middle of the
- * widest run of equally good phases (the most margin). */
+ * widest run of equally good phases (the most margin).
+ * With suspend gaps (MeasGap.h; `suspend_weight` > 0), a position that can
+ * measure the other's beacon only in a suspend gap counts that weight
+ * instead of 0: still measured, at a cost, so the plan prefers idle
+ * windows and three or more cells on other channels are all covered. */
 struct PhaseCell {
   uint16_t du = 0;
   uint8_t channel = 0;
@@ -46,6 +52,7 @@ struct PhaseParams {
   int64_t period_us = 102400;
   int64_t retune_us = 30000, guard_us = 3000, beacon_air_us = 500;
   int64_t step_us = 100;
+  double suspend_weight = 0; /* per position measurable only in a suspend gap (0: no suspend gaps) */
 };
 struct PhasePlan {
   int64_t phase_us = 0;
@@ -89,12 +96,16 @@ namespace mg_detail {
 inline double measurable(const PhaseCell &x, int32_t offset, const PhaseParams &pp) {
   if (x.positions.empty())
     return 0;
-  size_t ok = 0;
+  double ok = 0;
   for (const auto &pos : x.positions) {
     const std::vector<GridSpan> busy = {{0, x.beacon_us}, pos.first, pos.second};
-    ok += gap_window(offset, pp.beacon_air_us, pp.retune_us, pp.guard_us, pp.period_us, busy) ? 1 : 0;
+    if (gap_window(offset, pp.beacon_air_us, pp.retune_us, pp.guard_us, pp.period_us, busy))
+      ok += 1;
+    else if (pp.suspend_weight > 0 &&
+             gap_window(offset, pp.beacon_air_us, pp.retune_us, pp.guard_us, pp.period_us, {}))
+      ok += pp.suspend_weight;
   }
-  return static_cast<double>(ok) / static_cast<double>(x.positions.size());
+  return ok / static_cast<double>(x.positions.size());
 }
 inline bool arcs_overlap(int64_t a, int64_t la, int64_t b, int64_t lb, int64_t P) {
   auto mod = [P](int64_t v) { return ((v % P) + P) % P; };
@@ -117,8 +128,12 @@ inline double pair_score(const PhaseCell &joining, int64_t phase, const PhaseCel
 }
 } /* namespace mg_detail */
 
+/* `allowed` (optional): only phases it accepts are candidates (a live
+ * move: those reachable from where the cell is, ChannelSwitch.h
+ * rephase_plan). None accepted: score 0 at phase 0. */
 inline PhasePlan plan_phase(const PhaseCell &joining, const std::vector<PhaseCell> &existing,
-                            const PhaseParams &pp = {}) {
+                            const PhaseParams &pp = {},
+                            const std::function<bool(int64_t)> &allowed = {}) {
   using namespace mg_detail;
   PhasePlan best;
   const int64_t P = pp.period_us;
@@ -136,13 +151,19 @@ inline PhasePlan plan_phase(const PhaseCell &joining, const std::vector<PhaseCel
   std::vector<double> score;
   for (int64_t ph = 0; ph < P; ph += step) {
     double sc = 0;
-    for (const PhaseCell *e : same)
-      sc += pair_score(joining, ph, *e, pp);
+    if (allowed && !allowed(ph)) {
+      sc = -1; /* not a candidate */
+    } else {
+      for (const PhaseCell *e : same)
+        sc += pair_score(joining, ph, *e, pp);
+    }
     score.push_back(sc);
   }
   if (score.empty())
     return best;
   const double top = *std::max_element(score.begin(), score.end());
+  if (top < 0)
+    return best; /* no phase allowed */
   /* The widest run of `top` (circular), and its middle. */
   const size_t n = score.size();
   size_t best_len = 0, best_start = 0;

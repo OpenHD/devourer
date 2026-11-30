@@ -1,5 +1,7 @@
+#include "RxFilter.h"
 #include "RtlJaguar3Device.h"
 #include "TxQueueMap.h"
+#include "AcTxQueue.h"
 #include "PktBufWindow.h"
 #include "InitTimer.h"
 
@@ -25,6 +27,8 @@
 #include "ChannelFreq.h" /* radiotap CHANNEL freq -> channel (per-packet hop) */
 #include "FrameParserJaguar3.h"
 #include "NhmReader.h"       /* frame-free NHM power histogram (shared) */
+#include "NoiseFloorMath.h"  /* absolute NHM thresholds (ArmNhmBusy) */
+#include "jaguar3/NhmBusyMath.h" /* ArmNhmBusy/ReadNhmBusy register composers */
 #include "RateDefinitions.h" /* MGN_* rate enum (shared across the family) */
 #include "RtlTsf.h"          /* REG_TSFTR read/write shared with Jaguar1/2 */
 #include "SignalStop.h" /* g_devourer_should_stop — set by demo signal handlers */
@@ -83,6 +87,10 @@ struct WriteBatchScope {
 
 void RtlJaguar3Device::Init(Action_ParsedRadioPacket packetProcessor,
                             SelectedChannel channel) {
+  {
+    std::lock_guard<std::mutex> ccx(busy_window_mutex());
+    nhm_busy_forget();
+  }
   _rx_stop = false;
 
   /* A new session has sent no wide frame: a re-bring-up must not inherit the
@@ -111,6 +119,10 @@ void RtlJaguar3Device::Init(Action_ParsedRadioPacket packetProcessor,
    * the TX path (InitWrite, cold + warm); the RX-only
    * Init path has not been measured with it on a ground-station card. */
   _hal.rtw_hal_init(channel);  /* full vendor-source bring-up */
+  /* rtw_hal_init wrote this session's monitor filter maps. A TX-only
+   * InitWrite earlier on this object no longer applies: re-opening the maps
+   * in StartRxLoop would undo the beamformee arm's RXFLTMAP1 below. */
+  _rx_filters_closed = false;
   /* Tune the channel/bandwidth (5/10 MHz ChannelWidth re-clocks to narrowband),
    * then run IQK calibration (it reads RF18 for the tuned channel).
    *
@@ -169,6 +181,11 @@ void RtlJaguar3Device::Init(Action_ParsedRadioPacket packetProcessor,
      * RA has nothing to match. Give the beamformee a known identity here so
      * the sounder can address it; log it for the test harness. */
     static const uint8_t kBfeeMac[6] = {0x00, 0xe0, 0x4c, 0x88, 0x22, 0xce};
+    if (devourer::own_addr_identity_conflict(_cfg, kBfeeMac))
+      throw std::runtime_error(
+          "Jaguar3: rx.own_addr_only cannot serve a beamformee and an ACK "
+          "responder on different addresses (one MACID); give the responder "
+          "the beamformee address 00:e0:4c:88:22:ce");
     for (uint16_t i = 0; i < 6; ++i)
       _device.rtw_write8(0x0610 + i, kBfeeMac[i]);
     /* bf.mu upgrades the responder to an MU beamformee, whose report appends
@@ -193,6 +210,7 @@ void RtlJaguar3Device::Init(Action_ParsedRadioPacket packetProcessor,
       !SetAckResponder(*_cfg.rx.ack_responder)) /* DEVOURER_ACK_RESPONDER */
     throw std::runtime_error(
         "Jaguar3: configured ACK responder could not be armed");
+  apply_ac_tx_queue_knobs();
   apply_replay_wseq(); /* DEVOURER_REPLAY_WSEQ — end of both bring-ups,
                         * like Jaguar2's. */
   if (_cfg.debug.bb_dump) {
@@ -238,7 +256,7 @@ void RtlJaguar3Device::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
    * (0x6A0-0x6A4, so a TX-only session's unread frames can't fill the on-chip
    * RX FIFO) and never ran enable_rx_path (the 3-wire IGI toggle that puts the
    * RF into RX mode — without it the chip delivers zero frames). This caller
-   * wants RX, so restore the monitor_rx_cfg accept-all filters and enable the
+   * wants RX, so restore the monitor_rx_cfg filter maps and enable the
    * RX path. Serialized against the coex housekeeping tick, the only other
    * register writer right now. */
   if (_rx_filters_closed) {
@@ -250,9 +268,7 @@ void RtlJaguar3Device::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
     for (int attempt = 0; attempt < 5; ++attempt) {
       try {
         std::lock_guard<std::mutex> lk(_reg_mu);
-        _device.rtw_write<uint16_t>(0x06A0, 0xFFFF);
-        _device.rtw_write<uint16_t>(0x06A2, 0xFFFF);
-        _device.rtw_write<uint16_t>(0x06A4, 0xFFFF);
+        _hal.write_rx_filter_maps();
         _hal.enable_rx_path();
         _rx_filters_closed = false;
         _logger->info("Jaguar3: RX filters re-opened + RX path enabled for "
@@ -277,6 +293,17 @@ void RtlJaguar3Device::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
         _device, _logger, devourer::tonemask::Family::JGR3, _channel, 2,
         _cfg.rx.csi_mask ? _cfg.rx.csi_mask->c_str() : nullptr,
         _cfg.rx.nbi ? _cfg.rx.nbi->c_str() : nullptr);
+  }
+
+  /* rx.own_addr_only passes only unicast to MACID, which this bring-up never
+   * programs: say so if nothing has armed an identity by now. */
+  static constexpr uint8_t kNoMac[6] = {};
+  if (_cfg.rx.own_addr_only) {
+    std::lock_guard<std::mutex> lk(_reg_mu); /* against the coex tick */
+    if (devourer::ack::macid_is(_device, kNoMac))
+      _logger->warn("Jaguar3: rx.own_addr_only with MACID 00:00:00:00:00:00: no "
+                    "unicast passes until SetAckResponder or a station or beacon "
+                    "arm sets an identity");
   }
 
   _logger->info("Jaguar3: entering RX loop (kernel-style async URB queue)");
@@ -546,7 +573,14 @@ void RtlJaguar3Device::coex_runtime_loop() {
   auto next_tick = std::chrono::steady_clock::now();
   const auto period = std::chrono::seconds(2);
   while (!_coex_stop && !g_devourer_should_stop) {
-    if (!_rx_loop_active.load()) {
+    if (!_device.is_usb()) {
+      /* PCIe: there is no single-shot bulk read — RX (and so C2H) is the
+       * BD ring, which only StartRxLoop drains. A TX-only PCIe session keeps
+       * the coex heartbeat cadence here and sees no CCX tx.report (run
+       * DEVOURER_TX_WITH_RX=thread for those, as on J1/J2). Without this
+       * branch bulk_read_raw returns -1 at once and the loop spins. */
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    } else if (!_rx_loop_active.load()) {
       /* Drain bulk-IN (empties the FW C2H buffer). 200 ms timeout bounds
        * shutdown latency when the pipe is idle. */
       int n =
@@ -819,6 +853,27 @@ void RtlJaguar3Device::apply_dpdt_route_8822e() {
   }
 }
 
+/* Three bulk-OUT endpoints: DATA rides BE (TxQueueMap.h), where the
+ * lifetime reaches it. */
+bool RtlJaguar3Device::ac_queue_ok() const {
+  return jaguar3::per_queue_routing(_device.bulk_out_ep_count());
+}
+
+/* DEVOURER_TX_BE_FAST_RETRY / _AC_LIFETIME_US, from both bring-ups (Init
+ * and InitWrite): with three bulk-OUT endpoints DATA rides BE after either
+ * (TxQueueMap.h), so the lifetime must be programmed after either. After
+ * init_edca_cfg, before the debug replay (which keeps the last word) and
+ * before the coex thread starts, so no _reg_mu. Both Jaguar3 parts, the
+ * RTL8822C and RTL8822E, were measured with three bulk-OUT endpoints; below
+ * that DATA stays on MGMT, which is never aged. */
+void RtlJaguar3Device::apply_ac_tx_queue_knobs() {
+  if (_cfg.tx.ac_lifetime_us && !ac_queue_ok())
+    _logger->warn("Jaguar3: tx.ac_lifetime_us does not reach DATA with fewer "
+                  "than three bulk-OUT endpoints (DATA stays on MGMT)");
+  if (!devourer::apply_ac_tx_queue(_device, _cfg.tx))
+    throw std::runtime_error("Jaguar3: AC-queue options could not be set");
+}
+
 /* Golden-init replay — same file format as Jaguar2's ("%x %u %llx" = addr
  * width value per line, tests/decode_wseq.py output). */
 void RtlJaguar3Device::apply_replay_wseq() {
@@ -874,6 +929,8 @@ void RtlJaguar3Device::Stop() {
   {
     std::lock_guard<std::mutex> ccx(busy_window_mutex());
     busy_window_reset();
+    /* the NHM busy window dies with the session too (same residual) */
+    nhm_busy_forget();
   }
   _coex_stop = true;
   if (_coex_thread.joinable())
@@ -901,6 +958,10 @@ void RtlJaguar3Device::Stop() {
 }
 
 void RtlJaguar3Device::InitWrite(SelectedChannel channel) {
+  {
+    std::lock_guard<std::mutex> ccx(busy_window_mutex());
+    nhm_busy_forget();
+  }
   /* A new session has sent no wide frame: a re-bring-up must not inherit the
    * previous session's wide-TX IGI floor (_wide_tx_seen). */
   _wide_tx_seen.store(false, std::memory_order_relaxed);
@@ -965,6 +1026,11 @@ void RtlJaguar3Device::InitWrite(SelectedChannel channel) {
                   [this] { _device.flush_writes(); });
   WriteBatchScope batch(_device);
   _hal.rtw_hal_init(channel);  /* full vendor-source bring-up */
+  /* That bring-up wrote the monitor filter maps, so a "closed" state left by
+   * an earlier TX-only InitWrite on this object no longer describes the chip.
+   * Left set, start_rx_loop would rewrite the maps after a beamformee arm and
+   * take its control subtypes back out under rx.drop_ctrl. */
+  _rx_filters_closed = false;
   timer.stage("hal_init");
   /* 8822C at 40/80 MHz: IQK at 20 MHz, then retune — see Init. */
   const bool iqk_at_20 = _variant == jaguar3::ChipVariant::C8822C &&
@@ -1170,6 +1236,10 @@ void RtlJaguar3Device::InitWrite(SelectedChannel channel) {
       _cfg.tx.ack_timeout_us > 255   ? 255
       : _cfg.tx.ack_timeout_us < 1 ? 1
                                      : _cfg.tx.ack_timeout_us));
+  /* Inside the pipelined write batch, so a failed write most likely surfaces
+   * at batch.end() rather than as the helper's throw; bring-up fails either
+   * way. */
+  apply_ac_tx_queue_knobs();
   apply_replay_wseq(); /* DEVOURER_REPLAY_WSEQ golden-init replay (debug) */
   if (_cfg.debug.bb_dump) {
     /* Full MAC+BB dump (0x000..0x4ffc — MAC plane, then BB incl. the RF
@@ -1416,12 +1486,14 @@ RxEnergy RtlJaguar3Device::GetRxEnergy(bool with_nhm) {
   if (with_nhm) {
     std::lock_guard<std::mutex> ccx(busy_window_mutex());
     busy_window_note_nhm_read();
+    nhm_busy_forget(); /* read_nhm reprograms the busy-NHM recipe */
     devourer::read_nhm(
       devourer::nhm_regs_jgr3(), e.igi, rd,
       [this](uint16_t a, uint32_t m, uint32_t v) {
         _device.phy_set_bb_reg(a, m, v);
       },
-      e);
+      e, devourer::nhm_sample_period(ccx_tick_shift_now()),
+      ccx_tick_shift_now());
   }
 
   /* Reset: CCK FA 0x1a2c[15:14] 0->2, CCK CCA 0x1a2c[13:12] 0->2, then OFDM
@@ -1551,6 +1623,7 @@ void RtlJaguar3Device::SetMonitorChannel(SelectedChannel channel) {
 
   const bool ch_changed = channel.Channel != _channel.Channel;
   _channel = channel;
+  nhm_busy_forget();
   _radioManagement.set_channel_bwmode(channel.Channel, channel.ChannelOffset,
                                       channel.ChannelWidth);
   apply_igi_floor_locked(channel.Channel, channel.ChannelWidth);
@@ -1582,6 +1655,71 @@ void RtlJaguar3Device::SetMonitorChannel(SelectedChannel channel) {
     apply_txpkt_banks_locked();
 }
 
+/* Busy-airtime NHM (IRtlRadio::ArmNhmBusy). First call: read the three
+ * registers the recipe shares bits with, compose full dwords
+ * (NhmBusyMath.h), write thresholds + cfg + period and pulse the trigger.
+ * Later calls: period + trigger pulse only, from the cached dwords. The cache
+ * is valid only while this is the sole writer of 0x1e40/0x1e60; every other
+ * CCX arm path clears _nhm_busy_ready. */
+uint32_t RtlJaguar3Device::ArmNhmBusy(uint32_t window_us) {
+  std::lock_guard<std::mutex> lk(_reg_mu);
+  if (!_brought_up || window_us == 0)
+    return 0;
+  /* The CCX tick follows the BB clock: 8 us at 10 MHz, 16 us at 5 MHz. */
+  const unsigned tick_shift = ccx_tick_shift_now();
+  const uint16_t period = devourer::jgr3::nhm_period_for_us(window_us, tick_shift);
+  /* The NHM trigger re-arms the shared CCX engine, which destroys an armed
+   * CLM busy window on this map: note it under the CCX lock, as GetRxEnergy
+   * does, so that window reads back spoiled rather than valid. */
+  std::lock_guard<std::mutex> ccx(busy_window_mutex());
+  busy_window_note_nhm_read();
+  _nhm_busy_armed = false;
+  if (!_nhm_busy_ready) {
+    uint8_t th[11];
+    devourer::nf::nhm_abs_thresholds(th);
+    const devourer::jgr3::NhmProgram p = devourer::jgr3::compose_nhm_program(
+        _device.rtw_read<uint32_t>(0x1e40), _device.rtw_read<uint32_t>(0x1e5c),
+        _device.rtw_read<uint32_t>(0x1e60), th, devourer::jgr3::kNhmBusyCfg,
+        period);
+    /* A write that fails returns false rather than throwing: recompose
+     * from scratch next time instead of caching a half-written recipe. */
+    if (!_device.rtw_write<uint32_t>(0x1e44, p.w1e44) ||
+        !_device.rtw_write<uint32_t>(0x1e48, p.w1e48) ||
+        !_device.rtw_write<uint32_t>(0x1e5c, p.w1e5c))
+      return 0;
+    _nhm_busy_1e40 = p.w1e40;
+    _nhm_busy_1e60 = p.w1e60;
+  }
+  const uint32_t w40 = devourer::jgr3::nhm_with_period(_nhm_busy_1e40, period);
+  if (!_device.rtw_write<uint32_t>(0x1e40, w40) ||
+      !_device.rtw_write<uint32_t>(0x1e60, devourer::jgr3::nhm_trigger_low(_nhm_busy_1e60)) ||
+      !_device.rtw_write<uint32_t>(0x1e60, devourer::jgr3::nhm_trigger_high(_nhm_busy_1e60))) {
+    nhm_busy_forget();
+    return 0;
+  }
+  _nhm_busy_1e40 = w40;
+  _nhm_busy_ready = true;
+  _nhm_busy_armed = true;
+  return static_cast<uint32_t>(period) * (4u << tick_shift);
+}
+
+NhmBusy RtlJaguar3Device::ReadNhmBusy() {
+  std::lock_guard<std::mutex> lk(_reg_mu);
+  std::lock_guard<std::mutex> ccx(busy_window_mutex());
+  NhmBusy out;
+  if (!_brought_up || !_nhm_busy_armed)
+    return out;
+  const devourer::jgr3::NhmResult r = devourer::jgr3::parse_nhm_result(
+      _device.rtw_read<uint32_t>(0x2d4c), _device.rtw_read<uint32_t>(0x2d40),
+      _device.rtw_read<uint32_t>(0x2d44), _device.rtw_read<uint32_t>(0x2d48));
+  out.valid = r.ready;
+  for (int i = 0; i < 12; ++i)
+    out.buckets[i] = r.buckets[i];
+  out.duration = r.duration;
+  out.period = static_cast<uint16_t>(_nhm_busy_1e40 >> 16);
+  return out;
+}
+
 void RtlJaguar3Device::FastRetune(uint8_t channel, bool cache_rf) {
   std::lock_guard<std::mutex> lk(_reg_mu);
   if (channel == _channel.Channel)
@@ -1590,6 +1728,7 @@ void RtlJaguar3Device::FastRetune(uint8_t channel, bool cache_rf) {
    * change and report the blend as one channel's occupancy. */
   {
     std::lock_guard<std::mutex> ccx(busy_window_mutex());
+    _nhm_busy_armed = false;
     busy_window_note_retune();
   }
 
@@ -1625,9 +1764,11 @@ void RtlJaguar3Device::FastSetBandwidth(ChannelWidth_t bw) {
     return; /* no reconfiguration, so nothing to spoil */
   /* A bandwidth change reconfigures the front end, so a window armed before
    * it was measuring a different receiver — the same argument as a retune,
-   * and the full path below tunes the RF outright. */
+   * and the full path below tunes the RF outright. It also changes the CCX
+   * tick (ArmNhmBusy), so the recipe's period is stale too. */
   {
     std::lock_guard<std::mutex> ccx(busy_window_mutex());
+    nhm_busy_forget();
     busy_window_note_retune();
   }
   auto in_set = [](ChannelWidth_t b) {
@@ -1947,6 +2088,7 @@ devourer::AdapterCaps RtlJaguar3Device::GetAdapterCaps() {
   c.per_chain_rssi = true;
   /* CCX CLM via NhmReader's JGR3 map; separated arm-vs-quiet on air (#431). */
   c.busy_airtime_ok = true;
+  c.nhm_busy_ok = true; /* ArmNhmBusy / ReadNhmBusy */
   c.busy_airtime_measured = true;
   c.rx_energy_ok = true;
   /* Hardware ARQ (truth table at the AdapterCaps declarations): both dies
@@ -1959,6 +2101,9 @@ devourer::AdapterCaps RtlJaguar3Device::GetAdapterCaps() {
   c.station_mode_ok = _variant == jaguar3::ChipVariant::C8822C;
   /* TxMode::no_agg: AGG_EN=0 + BK=1 in build_tx_block. */
   c.tx_no_agg_ok = true;
+  c.rx_mac_filters_ok = true;
+  c.tx_ac_lifetime_ok = ac_queue_ok();
+  c.tx_be_fast_retry_ok = true;
   /* Per-packet TX power: the TXPWR_OFSET_TYPE bank selector + programmable
    * 0x1e70 offset banks (SetTxPacketPowerOffsetQdb / radiotap DBM_TX_POWER;
    * TxPktPwrBanks.h). Continuous in step_qdb units, ±63/-64 index travel, 2
@@ -2378,6 +2523,15 @@ bool RtlJaguar3Device::send_packet(const uint8_t *packet, size_t length) {
 }
 
 bool RtlJaguar3Device::send_built_block(uint8_t *block, size_t len) {
+  /* The block was sized for a shared URB; alone it can sit on a bulk-size
+   * multiple, which never airs. */
+  std::vector<uint8_t> repadded;
+  if (_device.is_usb() &&
+      jaguar3::repad_tx_block_8822c(
+          block, len, devourer::usb_bulk_mps(_device.speed()), repadded)) {
+    block = repadded.data();
+    len = repadded.size();
+  }
   const int rc = _device.bulk_send_data_sync_ep(tx_ep_for_descriptor(block),
                                                 block, len,
                                                 /*timeout_ms=*/20);
@@ -2405,9 +2559,17 @@ bool RtlJaguar3Device::send_one(const uint8_t *packet, size_t length,
   const uint16_t rlen = devourer::radiotap_hdr_len(packet, length);
   if (rlen == 0)
     return false;
-  std::vector<uint8_t> usb_frame(jaguar3::TXDESC_SIZE_8822C + (length - rlen),
-                                 0);
-  if (build_tx_block(packet, length, usb_frame.data(), 0, am) == 0)
+  /* A transfer of an exact bulk-MPS multiple never airs on this sync path
+   * (no ZLP): pad 8 bytes behind the descriptor then (TxAggPlan.h). */
+  const size_t frame_len = length - rlen;
+  const uint8_t pkt_offset =
+      _device.is_usb()
+          ? devourer::single_block_pkt_offset(
+                jaguar3::TXDESC_SIZE_8822C, frame_len, devourer::usb_bulk_mps(_device.speed()))
+          : 0;
+  std::vector<uint8_t> usb_frame(
+      jaguar3::TXDESC_SIZE_8822C + static_cast<size_t>(pkt_offset) * 8 + frame_len, 0);
+  if (build_tx_block(packet, length, usb_frame.data(), pkt_offset, am) == 0)
     return false;
   /* The endpoint IS the queue on this bus (TxQueueMap.h), unless the caller
    * forced one (tx_ep_for_qsel). */
@@ -2434,9 +2596,7 @@ size_t RtlJaguar3Device::send_packets(const TxPacketView *pkts, size_t count) {
 
   devourer::TxAggLimits lim;
   lim.desc_size = jaguar3::TXDESC_SIZE_8822C;
-  lim.bulk_size = _device.speed() >= devourer::kUsbSpeedSuper  ? 1024
-                  : _device.speed() >= devourer::kUsbSpeedHigh ? 512
-                                                               : 64;
+  lim.bulk_size = devourer::usb_bulk_mps(_device.speed());
   /* HalMAC chips parse at most 3 descriptors per bulk transfer (rtw88
    * usb_tx_agg_desc_num / halmac BLK_DESC_NUM) — beyond that the TXDMA
    * misparses (bench-proven on the 8822BU sibling: block 1 re-aired agg-num

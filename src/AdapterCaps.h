@@ -152,7 +152,10 @@ struct AdapterCaps {
    * on-air. The TX side lives in TxCaps.ldpc_ok. HT and VHT are separate
    * decoder paths in silicon, so the flags split: the RTL8821A field failure
    * ("PixelPilot can't RX LDPC from Eachine Sphere Link") is VHT-only. --- */
-  bool ldpc_rx_ht = false;  /* baseband decodes LDPC-coded HT PPDUs */
+  bool ldpc_rx_ht = false;  /* baseband decodes LDPC-coded HT PPDUs. RTL8733B:
+                             * measured false — 0/1542 LDPC MCS7 frames vs
+                             * 93% BCC from an 8822BU — while its TX-LDPC
+                             * (TxCaps.ldpc_ok) is measured true. */
   bool ldpc_rx_vht = false; /* baseband decodes LDPC-coded VHT PPDUs */
   /* Per-frame LDPC *reporting*: RxAtrib.ldpc is populated (RX-descriptor bit
    * on the 8812A die, PHY-status byte7[5] on Jaguar2/3). False on the 8814A —
@@ -249,8 +252,9 @@ struct AdapterCaps {
    * tx_retry_limit_ok: DEVOURER_TX_RETRY_LIMIT drives hardware autonomous
    * retransmission (measured 12/0/12 A/B: 8821AU, 8812BU, 8822CU; the 8733B
    * by airtime dose-response instead, 0/3/12 -> 1.00/4.00/12.32–12.33 airings per
-   * frame, because that die has no CCX path to judge its own frames
-   * (tests/rtl8733b_retry_limit_onair.sh); Kestrel
+   * frame — measured before that die's CCX reports were reached; its own
+   * tx.report off cell since pins 12.0 mean retries at 0.98 report coverage
+   * (tests/rtl8733b_retry_limit_onair.sh, tests/ack_txreport_matrix.sh); Kestrel
    * 8832CU witness-measured — the AX WD DATA_TXCNT_LMT field counts
    * ATTEMPTS, folded +1 to the N-retries contract, limits {0,2,8} -> modal
    * on-air copies {1,3,8-9}; the MT7612U by its own TX status FIFO -
@@ -346,6 +350,25 @@ struct AdapterCaps {
    * False everywhere else: the bit is ignored and a flagged frame can still
    * be folded into an aggregate at its neighbour's rate. */
   bool tx_no_agg_ok = false;
+  /* DeviceConfig::Rx::drop_ctrl and own_addr_only are applied by this
+   * backend's monitor RX setup. TRUE on Jaguar1, Jaguar2, Jaguar3 and the
+   * RTL8733B (on air: 8812AU, 8812BU, 8812CU, 8812EU, 8733BU, one unit
+   * each). False elsewhere: the knobs are ignored and the host sees every
+   * frame. */
+  bool rx_mac_filters_ok = false;
+  /* DeviceConfig::Tx::ac_lifetime_us reaches DATA (with data_on_be where
+   * DATA does not already ride BE): the MAC ages it out at the lifetime.
+   * TRUE with three bulk-OUT endpoints on the RTL8812A (Jaguar1), RTL8822B
+   * (Jaguar2), RTL8822C and RTL8822E (Jaguar3), and on the RTL8733B (on air:
+   * one 8812AU, 8812BU, 8812CU, 8812EU, 8733BU). False elsewhere, including
+   * the 8814A, 8821A, 8821C and two- or four-endpoint parts: DATA keeps
+   * MGMT, which is never aged. */
+  bool tx_ac_lifetime_ok = false;
+  /* DeviceConfig::Tx::be_fast_retry is applied. TRUE where
+   * tx_ac_lifetime_ok is, except the RTL8812A, which ignores it (it cut
+   * saturated throughput there) and logs that it does; also TRUE on Jaguar3
+   * below three endpoints, where it is written but DATA stays on MGMT. */
+  bool tx_be_fast_retry_ok = false;
 
   /* --- feature flags --- */
   /* Per-packet TX power: a per-frame power trim driven by radiotap
@@ -421,10 +444,17 @@ struct AdapterCaps {
    *
    * rx_energy_ok: IRtlRadio::GetRxEnergy returns real phydm FA/CCA/IGI
    * counters. Always false on a non-Realtek radio; false on the RTL8733B and
-   * Kestrel, which is exactly the false positive the cast produced. */
+   * Kestrel, which is exactly the false positive the cast produced.
+   *
+   * nhm_busy_ok: IRtlRadio::ArmNhmBusy / ReadNhmBusy are ported — the NHM
+   * half of the CCX engine over the absolute dBm table. Jaguar3 only, on
+   * air on the RTL8812EU (docs/rx-spectrum-sensing.md "Busy airtime above a
+   * fixed level"); false elsewhere means not ported. With it true, a 0 from
+   * ArmNhmBusy is the not-brought-up-yet / failed-write case. */
   bool busy_airtime_ok = false;
   bool busy_airtime_measured = false;
   bool rx_energy_ok = false;
+  bool nhm_busy_ok = false;
   /* Hardware timing. hw_rx_timestamp: every received frame is stamped with the
    * MAC's microsecond TSF at receive (RxPacket.RxAtrib.tsfl) — true on all
    * generations. hw_beacon_txtsf: this adapter, as a transmitter, inserts its

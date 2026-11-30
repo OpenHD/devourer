@@ -11,6 +11,7 @@
 #include <map>
 #include <optional>
 #include <random>
+#include <string>
 #include <vector>
 
 #include "cell/F1.h"
@@ -116,6 +117,21 @@ int main() {
     w.evaluate(-70, {{2, -60}, {3, -55}}, 0);
     auto b = w.evaluate(-70, {{2, -60}, {3, -55}}, 700);
     CHECK(b && *b == 3);
+    /* A weaker neighbour whose timer started first does not win over a
+     * stronger one still in its time-to-trigger (the three-cell rig: cell 2
+     * fired 1 s before cell 3, 19 dB stronger, had held for ttt). */
+    A3Trigger x(1, c);
+    CHECK(!x.evaluate(-60, {{2, -51}}, 0));                       /* only 2 qualifies */
+    CHECK(!x.evaluate(-60, {{2, -51}, {3, -32}}, 500));           /* 3 enters, stronger */
+    CHECK(!x.evaluate(-60, {{2, -51}, {3, -32}}, 700));           /* 2 held ttt; 3 has not */
+    auto x3 = x.evaluate(-60, {{2, -51}, {3, -32}}, 1140);        /* 3 held ttt */
+    CHECK(x3 && *x3 == 3);
+    /* ... and once the stronger one leaves, the weaker can fire again. */
+    A3Trigger y(1, c);
+    y.evaluate(-60, {{2, -51}, {3, -32}}, 0);
+    CHECK(!y.evaluate(-60, {{2, -51}, {3, std::nullopt}}, 300)); /* 3 stale: dropped */
+    auto y2 = y.evaluate(-60, {{2, -51}, {3, std::nullopt}}, 700);
+    CHECK(y2 && *y2 == 2);
     /* ttt 0: the first qualifying evaluation fires. */
     A3Config z = c;
     z.ttt_ms = 0;
@@ -263,6 +279,43 @@ int main() {
     CHECK(d && d->meas == r.meas && d->heard == r.heard);
   }
 
+  /* --- F1 v16: EVM, filtered, from the frames that carry one; "none" when
+   * none did, in both directions of the report. --- */
+  {
+    MeasTable t({4, 2000});
+    for (int i = 0; i < 20; ++i) {
+      t.update(2, 1, -55, 30, i * 100, -31.0);            /* own UE: EVM -31 dB */
+      t.update(1, 1, -72, 12, i * 100, i % 2 ? std::optional<double>(-18.0) : std::nullopt);
+      t.update(3, 2, -80, 8, i * 100);                    /* heard, no EVM ever */
+    }
+    f1::Report r;
+    r.du = 2;
+    f1::fill_report_measurements(r, 2, t.snapshot(1900));
+    CHECK(r.meas.size() == 1 && r.meas[0].evm_qdb == -124);
+    const f1::HeardUe *h1 = nullptr, *h3 = nullptr;
+    for (const auto &h : r.heard)
+      (h.cell == 1 ? h1 : h3) = &h;
+    CHECK(h1 && h1->evm_db == -18 && h3 && h3->evm_db == f1::kNoEvm8);
+    const auto w = f1::encode_report(r, {});
+    auto d = f1::decode_report(w.data(), w.size(), {});
+    CHECK(d && d->meas == r.meas && d->heard == r.heard);
+    /* a real EVM never encodes as "none": heard (8-bit dB) clamps at -127 */
+    MeasTable u({4, 2000});
+    u.update(5, 1, -55, 30, 0, -200.0);
+    f1::fill_report_measurements(r, 2, u.snapshot(0));
+    CHECK(r.heard.size() == 1 && r.heard[0].evm_db == f1::kNoEvm8 + 1);
+  }
+
+  /* --- F1 v17: the DU's TA per own UE round-trips in its report. --- */
+  {
+    f1::Report r;
+    r.du = 1;
+    r.meas = {{1, -200, 120, 0, -124, -431}, {2, -220, 100, 5, f1::kNoEvmQ, 37}};
+    const auto w = f1::encode_report(r, {});
+    auto d = f1::decode_report(w.data(), w.size(), {});
+    CHECK(d && d->meas == r.meas && d->meas[0].ta_us == -431 && d->meas[1].ta_us == 37);
+  }
+
   /* --- F1 v2: the measurement fields round-trip. --- */
   {
     f1::Report r;
@@ -325,7 +378,7 @@ int main() {
     mpdu[0] = 0x80;
     for (const HoIe &x : {a, newer, someone_else}) {
       auto ie = encode_ho_ie(x, k);
-      CHECK(ie.size() == 2 + 3 + 58 + 2 + kHoTagLen);
+      CHECK(ie.size() == 2 + 3 + 62 + 2 + kHoTagLen);
       mpdu.insert(mpdu.end(), ie.begin(), ie.end());
     }
     auto got = find_ho_ie(mpdu.data(), mpdu.size(), 1, 1, k);
@@ -346,6 +399,56 @@ int main() {
     auto not_bcn = mpdu;
     not_bcn[0] = 0x08; /* a data frame carrying the same bytes */
     CHECK(!find_ho_ie(not_bcn.data(), not_bcn.size(), 1, 1, k));
+    /* v4: the conditional fields ride the IE (covered by CRC and tag). */
+    HoIe cond = a;
+    cond.cond_lost_sf = 4;
+    cond.cond_margin_db = -3;
+    cond.cond_ttt_ms = 640;
+    std::vector<uint8_t> m3(36, 0);
+    m3[0] = 0x80;
+    const auto cie = encode_ho_ie(cond, k);
+    m3.insert(m3.end(), cie.begin(), cie.end());
+    auto gc = find_ho_ie(m3.data(), m3.size(), 1, 1, k);
+    CHECK(gc && *gc == cond && gc->conditional() && !a.conditional());
+    m3[m3.size() - kHoTagLen - 2 - 3] ^= 0x01; /* the margin, tampered */
+    CHECK(!find_ho_ie(m3.data(), m3.size(), 1, 1, k));
+  }
+
+  /* --- ChoCondition: the UE's own switch decision. --- */
+  {
+    HoIe h;
+    h.effective_sf = 1000; /* the expiry */
+    h.cond_lost_sf = 4;
+    h.cond_margin_db = 3;
+    h.cond_ttt_ms = 600;
+    using W = ChoCondition::Why;
+    ChoCondition c(h);
+    /* Serving heard, the target not measured: never. */
+    CHECK(c.update(100, 99, true, -60.0, std::nullopt, 0) == W::None);
+    /* The target 2 dB ahead: below the margin. */
+    CHECK(c.update(101, 100, true, -60.0, -58.0, 100) == W::None && c.held_ms(100) == -1);
+    /* 3 dB ahead from t=200: fires only after 600 ms of it. */
+    CHECK(c.update(102, 101, true, -60.0, -57.0, 200) == W::None && c.held_ms(200) == 0);
+    CHECK(c.update(103, 102, true, -60.0, -57.0, 700) == W::None);
+    /* A pass without the lead (or without a fresh target level) restarts the hold. */
+    CHECK(c.update(104, 103, true, -60.0, std::nullopt, 750) == W::None && c.held_ms(750) == -1);
+    CHECK(c.update(105, 104, true, -60.0, -56.0, 800) == W::None);
+    CHECK(c.update(111, 110, true, -60.0, -56.0, 1400) == W::TargetBetter);
+    /* The source silent: 3 superframes is not enough, 4 is. */
+    ChoCondition d(h);
+    CHECK(d.update(203, 200, true, -60.0, -70.0, 0) == W::None);
+    CHECK(d.update(204, 200, true, -60.0, -70.0, 100) == W::SourceLost);
+    /* No serving beacon heard yet (-1): not a loss. */
+    CHECK(d.update(500, -1, true, std::nullopt, std::nullopt, 200) == W::None);
+    /* The serving map no longer grants it (the source released it): lost. */
+    CHECK(d.update(501, 500, false, -60.0, -70.0, 300) == W::SourceLost);
+    /* At the expiry it has lapsed, even where a condition first holds there. */
+    ChoCondition e(h);
+    CHECK(e.update(999, 998, true, -60.0, -70.0, 0) == W::None);
+    CHECK(e.update(1000, 990, true, -60.0, -70.0, 100) == W::Expired); /* silent 10 sf, but lapsed */
+    CHECK(e.update(1001, 1000, false, -60.0, -50.0, 200) == W::Expired);
+    CHECK(std::string(cho_why_name(W::SourceLost)) == "source_lost" &&
+          std::string(cho_why_name(W::Expired)) == "expired");
   }
 
   /* --- Replay across beacons: the UE acts once, on a fresh command. --- */
@@ -428,9 +531,32 @@ int main() {
     CHECK(ul_seq_from_network_time(1000 * P + 50000 + 3, P) ==
           ul_seq_from_network_time(1000 * P + 50000 - 4, P));
     CHECK(ul_seq_from_network_time(1001 * P + 7, P) == ul_seq_from_network_time(1000 * P + 7, P) + 1);
+    /* DAPS across channels: a copy heard later in the superframe (a visit to
+     * the target's channel) maps to the UE's own uplink slot; one at the slot
+     * (incl. a timing advance) maps there too; the next slot is the next seq. */
+    {
+      const int64_t ph = 51200, ul = 16500; /* slot instant at 67700 in each superframe */
+      const int64_t S = 1000 * P;
+      const uint32_t at_slot = ul_seq_for_copy(S + 67700, ph, ul, P);
+      CHECK(at_slot == ul_seq_from_network_time(S + 67700, P));
+      CHECK(ul_seq_for_copy(S + 67700 - 400, ph, ul, P) == at_slot);       /* TA: heard 0.4 ms early */
+      CHECK(ul_seq_for_copy(S + 67700 + 40000, ph, ul, P) == at_slot);     /* a visit 40 ms later: next */
+      CHECK(ul_seq_from_network_time(S + 67700 + 40000, P) == at_slot + 1); /* ... the raw seq would differ */
+      CHECK(ul_seq_for_copy(S + 67700 + P, ph, ul, P) == at_slot + 1);     /* the next slot */
+      CHECK(ul_seq_for_copy(S + 67700 + P - 6000, ph, ul, P) == at_slot);  /* still before it */
+      /* The slot 200 us after a network-superframe boundary: the serving
+       * copy heard 400 us early (timing advance) is in the PREVIOUS raw
+       * superframe, a visit 30 ms later in the slot's — mapping BOTH (the CU
+       * maps every copy) gives one seq. */
+      CHECK(ul_seq_for_copy(S - 200, 0, 200, P) == ul_seq_for_copy(S + 30200, 0, 200, P));
+      CHECK(ul_seq_for_copy(S - 200, 0, 200, P) == ul_seq_from_network_time(S, P));
+      CHECK(ul_seq_from_network_time(S - 200, P) + 1 == ul_seq_from_network_time(S, P)); /* raw differ */
+      /* phase 0: slot at 16500 of the same network superframe */
+      CHECK(ul_seq_for_copy(S + 16500 + 50000, 0, ul, P) == ul_seq_from_network_time(S, P));
+    }
     /* F1 v5 Uplink round trip. */
     const Mac k = fake_mac(3);
-    f1::UplinkFwd u{2, 1, 1, 123456, -61};
+    f1::UplinkFwd u{2, 1, 1, 123456, 17521968566LL * 102400 + 51200, -61};
     const auto w = f1::encode_uplink(u, k);
     CHECK(f1::peek_type(w.data(), w.size()) == f1::Type::Uplink);
     auto du = f1::decode_uplink(w.data(), w.size(), k);
@@ -438,6 +564,69 @@ int main() {
     CHECK(!f1::decode_uplink(w.data(), w.size(), fake_mac(4)));
     for (size_t cut = 0; cut < w.size(); ++cut)
       CHECK(!f1::decode_uplink(w.data(), cut, k));
+  }
+
+  /* --- DL duplication: F1 v12 Downlink, and the UE's DL stream. --- */
+  {
+    const Mac k = fake_mac(3);
+    f1::DownlinkPdu pdu{2, 7, 0x0102030405060708ull, 4000000000u};
+    const auto w = f1::encode_downlink(pdu, k);
+    CHECK(f1::peek_type(w.data(), w.size()) == f1::Type::Downlink);
+    auto dd = f1::decode_downlink(w.data(), w.size(), k);
+    CHECK(dd && *dd == pdu);
+    CHECK(!f1::decode_downlink(w.data(), w.size(), fake_mac(4)));
+    for (size_t cut = 0; cut < w.size(); ++cut)
+      CHECK(!f1::decode_downlink(w.data(), cut, k));
+
+    const uint64_t E = 1000;
+    DlStreamRx rx;
+    CHECK(rx.accept(E, 10) && rx.accept(E, 11));
+    CHECK(!rx.accept(E, 11)); /* the target's copy of what the source delivered */
+    CHECK(rx.accept(E, 14));  /* 12, 13 missing ... */
+    CHECK(rx.missing_total() == 2 && rx.take_gaps().empty());
+    CHECK(rx.accept(E, 12));  /* ... 12 late: recovered */
+    CHECK(rx.missing_total() == 1);
+    for (uint32_t s = 15; s <= 13 + DlStreamRx::kReorder; ++s)
+      CHECK(rx.accept(E, s));
+    CHECK(rx.take_gaps().empty()); /* 13 is exactly kReorder behind: not yet */
+    CHECK(rx.accept(E, 14 + DlStreamRx::kReorder));
+    auto g = rx.take_gaps();
+    CHECK(g.size() == 1 && g[0].after_sn == 12 && g[0].missing == 1);
+    CHECK(rx.missing_confirmed() == 1 && rx.missing_total() == 1);
+    CHECK(rx.accept(E, 13));  /* a very late copy is still delivered once (counted lost) */
+    CHECK(!rx.accept(E, 13));
+    CHECK(rx.duplicates() == 2);
+    CHECK(rx.delivered() == 4 + (DlStreamRx::kReorder - 1) + 1 + 1);
+    /* An older epoch: a stale stream, ignored. */
+    CHECK(!rx.accept(E - 1, 100) && rx.stale() == 1);
+    /* A newer epoch starts over at sn 1 (a re-created stream, a restarted
+     * CU): nothing of it is a duplicate of the old one. */
+    CHECK(rx.accept(E + 1, 1) && rx.accept(E + 1, 2));
+    CHECK(rx.missing_total() == 1); /* only the old stream's 13 */
+
+    /* A jump beyond kMaxJump starts the count over: no gap of hundreds; a
+     * hole still pending before it is lost, attributed to where it was. */
+    DlStreamRx r2;
+    CHECK(r2.accept(E, 100) && r2.accept(E, 102));
+    CHECK(r2.accept(E, 102 + DlStreamRx::kMaxJump + 1));
+    g = r2.take_gaps();
+    CHECK(g.size() == 1 && g[0].after_sn == 100 && g[0].missing == 1);
+    CHECK(r2.missing_total() == 1);
+    /* A jump of exactly kMaxJump is tracked, and every hole of it is still
+     * inside the dedup window: a late copy at the oldest recovers it. */
+    DlStreamRx r4;
+    CHECK(r4.accept(E, 0) && r4.accept(E, DlStreamRx::kMaxJump));
+    CHECK(r4.take_gaps().empty() && r4.missing_total() == DlStreamRx::kMaxJump - 1); /* one run, pending */
+    CHECK(r4.accept(E, 1)); /* the oldest hole: delivered (late), not a duplicate */
+    CHECK(r4.duplicates() == 0 && r4.missing_total() == DlStreamRx::kMaxJump - 2);
+
+    /* Wrap: one run across 0xffffffff -> 0, one gap event. */
+    DlStreamRx r3;
+    CHECK(r3.accept(E, 0xfffffffeu) && r3.accept(E, 1));
+    CHECK(r3.missing_total() == 2); /* 0xffffffff, 0 */
+    CHECK(r3.accept(E, 2 + DlStreamRx::kReorder));
+    g = r3.take_gaps();
+    CHECK(g.size() == 1 && g[0].after_sn == 0xfffffffeu && g[0].missing == 2);
   }
 
   /* --- Measurement gaps (MeasGap.h): the neighbour offset, the NL and MR
@@ -492,6 +681,26 @@ int main() {
     CHECK(!gap_window(100000, beacon, retune, guard, P, busy)); /* wraps onto the serving beacon */
     CHECK(!gap_window(80000, beacon, retune, guard, P, busy));  /* [54000, 106500) wraps onto the beacon */
     CHECK(gap_window(70000, beacon, retune, guard, P, busy));   /* [44000, 96500): clear */
+    /* Suspend gaps: the pattern, the DU's DL skip, and which neighbours. */
+    {
+      int n = 0;
+      for (int64_t sf = 0; sf < 200; ++sf)
+        n += suspend_sf(sf, 2, 20) ? 1 : 0;
+      CHECK(n == 10);                                       /* one in `every` */
+      CHECK(suspend_sf(14, 2, 20) && !suspend_sf(14, 1, 20)); /* staggered by UE id */
+      CHECK(suspend_dl_skip(14, 2, 20) && suspend_dl_skip(15, 2, 20) && !suspend_dl_skip(16, 2, 20));
+      CHECK(!suspend_sf(14, 2, 0) && !suspend_dl_skip(15, 2, 0)); /* off */
+      CHECK(suspend_sf(-6, 2, 20));                         /* negative superframes stay in step */
+      const Neighbour idle_ok{2, 157, 60000}, slots{3, 157, 13450}, same{4, 149, 13450}, band{5, 6, 13450};
+      CHECK(!suspend_only(idle_ok, 149, retune, guard, P, busy)); /* an idle window exists */
+      CHECK(suspend_only(slots, 149, retune, guard, P, busy));    /* only over its own slots */
+      CHECK(!suspend_only(same, 149, retune, guard, P, busy));    /* same channel: no gap at all */
+      CHECK(!suspend_only(band, 149, retune, guard, P, busy));    /* across bands: never */
+      CHECK(!needs_suspend({idle_ok, same, band}, 149, retune, guard, P, busy));
+      CHECK(needs_suspend({idle_ok, slots}, 149, retune, guard, P, busy));
+      /* A retune too long for any window in P: no suspend gap either. */
+      CHECK(!suspend_only(slots, 149, 60000, guard, P, busy));
+    }
     /* F1 v7: Neighbours, and the UEs' own measurements in a Report. */
     f1::Neighbours nb{1, 777, {{2, 157, 60000}, {3, 36, 13450}}};
     const auto wn = f1::encode_neighbours(nb, k);
@@ -544,6 +753,13 @@ int main() {
     wide.retune_us = 30000;
     wide.guard_us = 3000;
     CHECK(plan_phase(b, {a}, wide).score < 2);
+    /* A live move (`allowed`): the best phase among those it may take — here
+     * not 51200 (refused) but the next best reachable; none allowed: 0. */
+    auto pr = plan_phase(b, {a}, pp, [](int64_t ph) { return ph < 48500 || ph > 53900; });
+    CHECK(pr.phase_us < 48500 || pr.phase_us > 53900);
+    CHECK(pr.score < 2 && pr.score == mg_detail::pair_score(b, pr.phase_us, a, pp));
+    auto none = plan_phase(b, {a}, pp, [](int64_t) { return false; });
+    CHECK(none.score == 0 && none.pairs.empty());
     /* The same channel: disjoint active spans. */
     b.channel = 149;
     p = plan_phase(b, {a}, pp);
@@ -556,6 +772,32 @@ int main() {
     PhaseCell j = phase_cell(3, 36, 0, 102400, d.fixed, d.positions);
     p = plan_phase(j, {a, c2}, pp);
     CHECK(p.max_score == 4 && p.score >= 1 && p.score < 4);
+    /* With suspend gaps every direction of every pair is covered (score > 0
+     * per direction), and the plan still prefers the idle windows: the
+     * idle-only optimum is kept where it exists. */
+    PhaseParams sp = pp;
+    sp.suspend_weight = 0.25;
+    CHECK(plan_phase(phase_cell(2, 157, 0, 102400, d.fixed, d.positions), {a}, sp).phase_us == 51200);
+    auto p3 = plan_phase(j, {a, c2}, sp);
+    for (const auto &pr : p3.pairs) {
+      const PhaseCell &e = pr.first == 1 ? a : c2;
+      CHECK(mg_detail::measurable(e, neighbour_offset_us(p3.phase_us, e.phase_us, 102400), sp) > 0);
+      CHECK(mg_detail::measurable(j, neighbour_offset_us(e.phase_us, p3.phase_us, 102400), sp) > 0);
+    }
+    /* ... and the pair the third cell cannot reach idle is suspend-only. */
+    {
+      const std::vector<GridSpan> busy3 = {{0, 1500}, {1500, 4000}, {14500, 2000}};
+      bool some_suspend = false;
+      for (const PhaseCell *e : std::vector<const PhaseCell *>{&a, &c2}) {
+        Neighbour n{e->du, e->channel, neighbour_offset_us(e->phase_us, p3.phase_us, 102400)};
+        some_suspend = some_suspend || suspend_only(n, 36, 26000, 2000, 102400, busy3);
+      }
+      Neighbour back_a{3, 36, neighbour_offset_us(p3.phase_us, 0, 102400)};
+      Neighbour back_c{3, 36, neighbour_offset_us(p3.phase_us, 51200, 102400)};
+      some_suspend = some_suspend || suspend_only(back_a, 149, 26000, 2000, 102400, busy3) ||
+                     suspend_only(back_c, 157, 26000, 2000, 102400, busy3);
+      CHECK(some_suspend);
+    }
     /* Across bands: no gap credit (the UEs never gap there). */
     PhaseCell lo = phase_cell(4, 6, 0, 102400, d.fixed, d.positions);
     CHECK(mg_detail::pair_score(lo, 51200, a, pp) == 0);
@@ -676,11 +918,16 @@ int main() {
     HoCommand hc;
     hc.id = 9;
     hc.home = HomeId{true, 0, 0, jm};
+    hc.ta_us = -428; /* v17: the source's TA travels with the UE */
+    hc.cond_lost_sf = 4; /* v18: a conditional command */
+    hc.cond_margin_db = -2;
+    hc.cond_ttt_ms = 640;
     const auto wh = f1::encode_handover(2, hc, fake_mac(0xF1));
     auto dh = f1::decode_handover(wh.data(), wh.size(), fake_mac(0xF1));
-    CHECK(dh && dh->second.home == hc.home);
+    CHECK(dh && dh->second.home == hc.home && dh->second.ta_us == -428);
+    CHECK(dh && dh->second == hc && dh->second.conditional());
     auto badk = wh;
-    badk[badk.size() - 8 - 7] = 2; /* home kind 2: unknown */
+    badk[badk.size() - 8 - 4 - 2 - 7] = 2; /* home kind 2: unknown (before the TA and cond) */
     CHECK(!f1::decode_handover(badk.data(), badk.size(), Mac{}));
     /* Per-UE area keys: A_u from the UE's key, wrapped for one DU. */
     const auto au = ue_area_key(fake_mac(0x11));
@@ -792,7 +1039,7 @@ int main() {
       const auto nl = encode_nl_ie(cell, gen, list, Mac{});
       b.insert(b.end(), nl.begin(), nl.end());
       if (with_sig) {
-        const auto sg = encode_nl_sig_ie(cell, gen, nl, signer(sign_key));
+        const auto sg = encode_nl_sig_ie(cell, gen, 500, 64, nl, signer(sign_key));
         b.insert(b.end(), sg.begin(), sg.end());
       }
       const auto ce = encode_nl_cert_ie(cell, cert_pub, cert_sig);
@@ -803,9 +1050,9 @@ int main() {
     NlVerifier v(fake_pub(ca), verify);
     auto good = beacon(2, 7, l1, k2, true, fake_pub(k2), cert2);
     auto r = v.check(good.data(), good.size(), 2);
-    CHECK(r && r->gen == 7 && r->cells == l1);                       /* the chain holds */
-    auto nosig = beacon(2, 7, l1, k2, false, fake_pub(k2), cert2);
-    CHECK(v.check(nosig.data(), nosig.size(), 2));                   /* the same list, verified before */
+    CHECK(r && r->nl.gen == 7 && r->nl.cells == l1 && r->win == 500 && r->win_sf == 64); /* the chain holds */
+    auto again = beacon(2, 7, l1, k2, true, fake_pub(k2), cert2);
+    CHECK(v.check(again.data(), again.size(), 2));                   /* the same list + window: from the cache */
     const std::vector<Neighbour> l2 = {{1, 149, 12345}};
     auto changed = beacon(2, 7, l2, k2, false, fake_pub(k2), cert2);
     CHECK(!v.check(changed.data(), changed.size(), 2));              /* a new list needs its signature */
@@ -828,7 +1075,7 @@ int main() {
       swapped[0] = 0x80;
       const auto nl_a = encode_nl_ie(2, 9, l1, Mac{});
       const auto nl_b = encode_nl_ie(2, 9, l2, Mac{});
-      const auto sg = encode_nl_sig_ie(2, 9, nl_b, signer(k2));
+      const auto sg = encode_nl_sig_ie(2, 9, 500, 64, nl_b, signer(k2));
       const auto ce = encode_nl_cert_ie(2, fake_pub(k2), cert2);
       for (const auto *ie : {&nl_a, &sg, &ce})
         swapped.insert(swapped.end(), ie->begin(), ie->end());
@@ -837,6 +1084,60 @@ int main() {
     auto okb = beacon(2, 9, l2, k2, true, fake_pub(k2), cert2);
     CHECK(fresh.check(okb.data(), okb.size(), 2));
     CHECK(!fresh.check(okb.data(), okb.size(), 5));                  /* not cell 5's list */
+    {
+      /* The window is signed: a genuine signature relabelled with another
+       * window (a replayer making an old beacon look fresh) is refused. */
+      NlVerifier v3(fake_pub(ca), verify);
+      auto w = beacon(2, 12, l1, k2, true, fake_pub(k2), cert2); /* signed for window 500 */
+      for (size_t i = 36; i + 1 < w.size(); ++i)
+        if (w[i] == 221 && w[i + 5] == 'N' && w[i + 6] == 'S') {
+          w[i + 2 + 3 + 9] ^= 1; /* the window's low byte: 500 -> 501 */
+          break;
+        }
+      CHECK(!v3.check(w.data(), w.size(), 2));
+      auto w2 = beacon(2, 12, l1, k2, true, fake_pub(k2), cert2);
+      auto ok2 = v3.check(w2.data(), w2.size(), 2);
+      CHECK(ok2 && ok2->win == 500);
+      /* v3: the window's LENGTH is signed too — relabelling a 64-superframe
+       * signature as a 1-superframe one (or back) is refused; a zero length
+       * is never valid. */
+      NlVerifier v4(fake_pub(ca), verify);
+      auto w3 = beacon(2, 13, l1, k2, true, fake_pub(k2), cert2);
+      for (size_t i = 36; i + 1 < w3.size(); ++i)
+        if (w3[i] == 221 && w3[i + 5] == 'N' && w3[i + 6] == 'S') {
+          w3[i + 2 + 3 + 17] = 1; /* win_sf's low byte (after the 8-byte win): 64 -> 1 */
+          break;
+        }
+      CHECK(!v4.check(w3.data(), w3.size(), 2));
+      {
+        std::vector<uint8_t> b1(36, 0);
+        b1[0] = 0x80;
+        const auto nl = encode_nl_ie(2, 14, l1, Mac{});
+        const auto sg = encode_nl_sig_ie(2, 14, 77000, 1, nl, signer(k2)); /* per superframe */
+        const auto ce = encode_nl_cert_ie(2, fake_pub(k2), cert2);
+        for (const auto *ie : {&nl, &sg, &ce})
+          b1.insert(b1.end(), ie->begin(), ie->end());
+        auto o1 = v4.check(b1.data(), b1.size(), 2);
+        CHECK(o1 && o1->win == 77000 && o1->win_sf == 1);
+        CHECK(encode_nl_sig_ie(2, 14, 77000, 0, nl, signer(k2)).empty());
+        /* win is 64-bit: net_sf / win_sf=1 can exceed 2^32 (net_sf is
+         * PTP-derived, ~2^34), so a small window must not overflow it. */
+        NlVerifier v5(fake_pub(ca), verify);
+        std::vector<uint8_t> b2(36, 0);
+        b2[0] = 0x80;
+        const uint64_t big = (uint64_t{1} << 34) + 123; /* > 2^32 */
+        const auto nl2 = encode_nl_ie(2, 15, l1, Mac{});
+        const auto sg2 = encode_nl_sig_ie(2, 15, big, 1, nl2, signer(k2));
+        const auto ce2 = encode_nl_cert_ie(2, fake_pub(k2), cert2);
+        for (const auto *ie : {&nl2, &sg2, &ce2})
+          b2.insert(b2.end(), ie->begin(), ie->end());
+        auto o2 = v5.check(b2.data(), b2.size(), 2);
+        CHECK(o2 && o2->win == big && o2->win_sf == 1);
+      }
+      /* A list with no signature IE at all: refused even when cached. */
+      auto bare = beacon(2, 12, l1, k2, false, fake_pub(k2), cert2);
+      CHECK(!v3.check(bare.data(), bare.size(), 2));
+    }
     {
       /* A genuine signed list FOLLOWED by a forged CRC-valid one (same cell,
        * same gen): refused — never the forged entries. Before any cache. */

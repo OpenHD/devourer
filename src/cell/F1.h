@@ -51,6 +51,7 @@
 #include <cmath>
 #include <cstddef>
 #include <array>
+#include <climits>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -77,7 +78,17 @@ namespace devourer::cell::f1 {
  * 6: Handover carries the target's channel (inter-frequency). */
 /* 8: Phase (CU -> DU: a joining DU's TBTT phase, src/cell/PhasePlan.h); a
  * Report with phase_us < 0 asks for one. */
-constexpr uint8_t kVersion = 11; /* v11: AreaKeys (per-UE area credentials) */
+/* 12: Downlink (CU -> DU, the CU's DL PDUs; DAPS duplicates them). 13:
+ * Report carries the DU's suspend-gap period. */
+/* 14: Uplink carries its reception instant (net_us). */
+/* v14: Uplink.net_us; v15: ChannelSwitch; v16: EVM in HeardUe and UeMeas;
+ * v17: UeMeas.ta_us and HoCommand.ta_us (the TA carried in a handover);
+ * v18: HoCommand's conditional fields (cond_lost_sf, cond_margin_db,
+ * cond_ttt_ms: the conditional handover);
+ * v19: ChannelSwitchCmd.phase_us (a live cell's phase move) */
+constexpr uint8_t kVersion = 19;
+constexpr int8_t kNoEvm8 = INT8_MIN;    /* HeardUe.evm_db: none measured */
+constexpr int16_t kNoEvmQ = INT16_MIN;  /* UeMeas.evm_qdb: none measured */
 constexpr size_t kTagLen = 8;
 constexpr size_t kMaxFixed = 8;
 constexpr size_t kMaxPositions = kMaxUesPerCell;
@@ -85,12 +96,12 @@ constexpr size_t kMaxUes = kMaxUesPerCell;
 constexpr size_t kMaxHeard = 64;
 /* Every UE of a full cell with a full MR (serving + kMaxNeighbours). */
 constexpr size_t kMaxUeMeas = kMaxUesPerCell * (kMaxNeighbours + 1); /* 216 < 256 */
-/* Every F1 message fits this (a report at every list bound is 3673 bytes;
+/* Every F1 message fits this (a report at every list bound is 3675 bytes;
  * the cell_m6 ctest encodes one): the receive buffer on both sides. */
 constexpr size_t kMaxDatagram = 8192;
 
 enum class Type : uint8_t { Report = 1, Schedule = 2, Ack = 3, Handover = 4, Uplink = 5, Neighbours = 6,
-                            Phase = 7, AreaKeys = 8 };
+                            Phase = 7, AreaKeys = 8, Downlink = 9, ChannelSwitch = 10 };
 enum class AckStatus : uint8_t { Staged = 0, Applied = 1, Stale = 2, Late = 3, Invalid = 4 };
 
 inline const char *ack_status_name(AckStatus s) {
@@ -117,6 +128,7 @@ struct HeardUe {
   int8_t rssi_dbm = 0; /* filtered (src/cell/Handover.h L3Filter), dBm */
   int8_t snr_db = 0;   /* filtered, dB */
   uint16_t age_ms = 0; /* since its newest sample, at report time (saturates) */
+  int8_t evm_db = kNoEvm8; /* filtered EVM, dB (negative); kNoEvm8: none */
   bool operator==(const HeardUe &) const = default;
 };
 /* What a UE measured itself (its MR IE, src/cell/MeasGap.h): `cell`'s
@@ -135,6 +147,8 @@ struct UeMeas {
   int16_t rssi_qdbm = 0;
   int16_t snr_qdb = 0;
   uint16_t age_ms = 0; /* since its newest sample, at report time (saturates) */
+  int16_t evm_qdb = kNoEvmQ; /* filtered EVM, quarter dB; kNoEvmQ: none */
+  int16_t ta_us = 0;         /* the DU's timing advance for this UE now */
   bool operator==(const UeMeas &) const = default;
 };
 
@@ -149,6 +163,9 @@ struct Report {
   uint8_t channel = 0;
   int64_t phase_us = 0;
   int64_t period_us = 0;
+  /* Its suspend-gap pattern (MeasGap.h): one superframe in this many, 0 =
+   * none — how seldom a neighbour only a suspend gap reaches is measured. */
+  uint16_t gap_suspend_sf = 0;
   uint64_t net_sf = 0;
   /* Network superframe - local superframe (valid with net_sf != 0): with
    * the phase, what fixes this DU's TSF against every other's. */
@@ -182,7 +199,7 @@ struct Schedule {
 };
 
 /* What an Ack acknowledges. */
-enum class AckKind : uint8_t { Schedule = 0, Handover = 1 };
+enum class AckKind : uint8_t { Schedule = 0, Handover = 1, ChannelSwitch = 2 };
 
 struct Ack {
   uint16_t du = 0;
@@ -334,9 +351,11 @@ inline void fill_report_measurements(Report &r, uint16_t own, const std::vector<
   for (const MeasEntry &e : snap) {
     if (e.cell == own) {
       if (r.meas.size() < kMaxUes)
-        r.meas.push_back({e.ue, clampq(e.rssi_dbm), clampq(e.snr_db), age16(e.age_ms)});
+        r.meas.push_back({e.ue, clampq(e.rssi_dbm), clampq(e.snr_db), age16(e.age_ms),
+                          e.evm_valid ? std::max<int16_t>(clampq(e.evm_db), kNoEvmQ + 1) : kNoEvmQ});
     } else if (r.heard.size() < kMaxHeard) {
-      r.heard.push_back({e.cell, e.ue, clamp8(e.rssi_dbm), clamp8(e.snr_db), age16(e.age_ms)});
+      r.heard.push_back({e.cell, e.ue, clamp8(e.rssi_dbm), clamp8(e.snr_db), age16(e.age_ms),
+                         e.evm_valid ? std::max<int8_t>(clamp8(e.evm_db), kNoEvm8 + 1) : kNoEvm8});
     }
   }
 }
@@ -345,7 +364,7 @@ inline void fill_report_measurements(Report &r, uint16_t own, const std::vector<
 inline std::optional<Type> peek_type(const uint8_t *p, size_t n) {
   if (p == nullptr || n < 4 + kTagLen || p[0] != 'F' || p[1] != '1' || p[2] != kVersion)
     return std::nullopt;
-  if (p[3] < 1 || p[3] > 8)
+  if (p[3] < 1 || p[3] > static_cast<uint8_t>(Type::ChannelSwitch))
     return std::nullopt;
   return static_cast<Type>(p[3]);
 }
@@ -365,6 +384,7 @@ inline std::vector<uint8_t> encode_report(const Report &r, const Mac &mac) {
   m.push_back(r.channel);
   put(m, static_cast<uint64_t>(r.phase_us), 8);
   put(m, static_cast<uint64_t>(r.period_us), 8);
+  put(m, r.gap_suspend_sf, 2);
   put(m, r.net_sf, 8);
   put(m, static_cast<uint64_t>(r.net_off), 8);
   put(m, r.seq, 8);
@@ -386,6 +406,7 @@ inline std::vector<uint8_t> encode_report(const Report &r, const Mac &mac) {
     m.push_back(static_cast<uint8_t>(h.rssi_dbm));
     m.push_back(static_cast<uint8_t>(h.snr_db));
     put(m, h.age_ms, 2);
+    m.push_back(static_cast<uint8_t>(h.evm_db));
   }
   m.push_back(static_cast<uint8_t>(r.meas.size()));
   for (const UeMeas &q : r.meas) {
@@ -393,6 +414,8 @@ inline std::vector<uint8_t> encode_report(const Report &r, const Mac &mac) {
     put(m, static_cast<uint16_t>(q.rssi_qdbm), 2);
     put(m, static_cast<uint16_t>(q.snr_qdb), 2);
     put(m, q.age_ms, 2);
+    put(m, static_cast<uint16_t>(q.evm_qdb), 2);
+    put(m, static_cast<uint16_t>(q.ta_us), 2);
   }
   m.push_back(static_cast<uint8_t>(r.ue_meas.size()));
   for (const UeCellMeas &q : r.ue_meas) {
@@ -430,6 +453,7 @@ inline std::optional<Report> decode_report(const uint8_t *p, size_t n, const Mac
   x.channel = static_cast<uint8_t>(r.get(1));
   x.phase_us = static_cast<int64_t>(r.get(8));
   x.period_us = static_cast<int64_t>(r.get(8));
+  x.gap_suspend_sf = static_cast<uint16_t>(r.get(2));
   x.net_sf = r.get(8);
   x.net_off = static_cast<int64_t>(r.get(8));
   x.seq = r.get(8);
@@ -461,6 +485,7 @@ inline std::optional<Report> decode_report(const uint8_t *p, size_t n, const Mac
     h.rssi_dbm = static_cast<int8_t>(r.get(1));
     h.snr_db = static_cast<int8_t>(r.get(1));
     h.age_ms = static_cast<uint16_t>(r.get(2));
+    h.evm_db = static_cast<int8_t>(r.get(1));
     x.heard.push_back(h);
   }
   const size_t nm = r.get(1);
@@ -472,6 +497,8 @@ inline std::optional<Report> decode_report(const uint8_t *p, size_t n, const Mac
     q.rssi_qdbm = static_cast<int16_t>(static_cast<uint16_t>(r.get(2)));
     q.snr_qdb = static_cast<int16_t>(static_cast<uint16_t>(r.get(2)));
     q.age_ms = static_cast<uint16_t>(r.get(2));
+    q.evm_qdb = static_cast<int16_t>(static_cast<uint16_t>(r.get(2)));
+    q.ta_us = static_cast<int16_t>(static_cast<uint16_t>(r.get(2)));
     x.meas.push_back(q);
   }
   const size_t nu = r.get(1);
@@ -549,7 +576,7 @@ inline std::optional<Ack> decode_ack(const uint8_t *p, size_t n, const Mac &mac)
   Ack a;
   a.du = static_cast<uint16_t>(r.get(2));
   const uint8_t kind = static_cast<uint8_t>(r.get(1));
-  if (kind > static_cast<uint8_t>(AckKind::Handover))
+  if (kind > static_cast<uint8_t>(AckKind::ChannelSwitch))
     return std::nullopt;
   a.kind = static_cast<AckKind>(kind);
   a.version = static_cast<uint32_t>(r.get(4));
@@ -579,6 +606,10 @@ inline std::vector<uint8_t> encode_handover(uint16_t du, const HoCommand &h, con
   put(m, h.seq, 8);
   m.insert(m.end(), h.ctx.begin(), h.ctx.end());
   put_home(m, h.home);
+  put(m, static_cast<uint16_t>(h.ta_us), 2);
+  m.push_back(h.cond_lost_sf);
+  m.push_back(static_cast<uint8_t>(h.cond_margin_db));
+  put(m, h.cond_ttt_ms, 2);
   return seal(std::move(m), mac);
 }
 
@@ -605,9 +636,61 @@ inline std::optional<std::pair<uint16_t, HoCommand>> decode_handover(const uint8
   for (auto &b : h.ctx)
     b = static_cast<uint8_t>(r.get(1));
   h.home = get_home(r);
+  h.ta_us = static_cast<int16_t>(static_cast<uint16_t>(r.get(2)));
+  h.cond_lost_sf = static_cast<uint8_t>(r.get(1));
+  h.cond_margin_db = static_cast<int8_t>(static_cast<uint8_t>(r.get(1)));
+  h.cond_ttt_ms = static_cast<uint16_t>(r.get(2));
   if (!r.ok || r.i != r.n)
     return std::nullopt;
   return std::make_pair(du, h);
+}
+
+/* A running cell's move to another channel (ChannelSwitch.h), CU -> that
+ * DU: from the network superframe `effective_net_sf` it serves on `channel`.
+ * `seq` orders the copies (a replayed or reordered one is Stale). The DU
+ * acks each copy Staged (and announces the move), or Late/Invalid; at the
+ * instant it acks the outcome: Applied once it moved, Invalid if it did not
+ * (not announced long enough, missed, or the radio failed). */
+struct ChannelSwitchCmd {
+  uint16_t du = 0;
+  uint32_t id = 0;
+  uint8_t channel = 0;
+  uint64_t effective_net_sf = 0;
+  uint64_t seq = 0;
+  /* v19: >= 0 = move the cell's TBTT to this phase (us, < its period) on
+   * its channel, with its UEs (ChannelSwitch.h v2); -1 = a channel move. */
+  int32_t phase_us = -1;
+  bool operator==(const ChannelSwitchCmd &) const = default;
+};
+
+inline std::vector<uint8_t> encode_channel_switch(const ChannelSwitchCmd &c, const Mac &mac) {
+  using namespace detail;
+  auto m = head(Type::ChannelSwitch);
+  put(m, c.du, 2);
+  put(m, c.id, 4);
+  m.push_back(c.channel);
+  put(m, c.effective_net_sf, 8);
+  put(m, c.seq, 8);
+  put(m, static_cast<uint32_t>(c.phase_us), 4);
+  return seal(std::move(m), mac);
+}
+
+inline std::optional<ChannelSwitchCmd> decode_channel_switch(const uint8_t *p, size_t n, const Mac &mac) {
+  using namespace detail;
+  auto o = open(p, n, Type::ChannelSwitch, mac);
+  if (!o)
+    return std::nullopt;
+  Rd &r = *o;
+  ChannelSwitchCmd c;
+  c.du = static_cast<uint16_t>(r.get(2));
+  c.id = static_cast<uint32_t>(r.get(4));
+  c.channel = static_cast<uint8_t>(r.get(1));
+  c.effective_net_sf = r.get(8);
+  c.seq = r.get(8);
+  c.phase_us = static_cast<int32_t>(static_cast<uint32_t>(r.get(4)));
+  if (!r.ok || r.i != r.n || c.channel == 0 || c.phase_us < -1)
+    return std::nullopt;
+  return c;
 }
 
 /* DAPS (M6): one UE uplink a DU heard, forwarded to the CU. `cell`/`ue`
@@ -617,6 +700,10 @@ struct UplinkFwd {
   uint16_t du = 0;
   uint16_t cell = 0, ue = 0;
   uint32_t seq = 0;
+  /* The reception instant on the network timebase (us): the CU maps a copy
+   * heard by another cell's DU to the UE's own uplink slot (Handover.h
+   * ul_seq_for_copy) — a sequential-DAPS visit sends it later. */
+  int64_t net_us = 0;
   int8_t rssi_dbm = 0;
   bool operator==(const UplinkFwd &) const = default;
 };
@@ -628,6 +715,7 @@ inline std::vector<uint8_t> encode_uplink(const UplinkFwd &u, const Mac &mac) {
   put(m, u.cell, 2);
   put(m, u.ue, 2);
   put(m, u.seq, 4);
+  put(m, static_cast<uint64_t>(u.net_us), 8);
   m.push_back(static_cast<uint8_t>(u.rssi_dbm));
   return seal(std::move(m), mac);
 }
@@ -643,10 +731,54 @@ inline std::optional<UplinkFwd> decode_uplink(const uint8_t *p, size_t n, const 
   u.cell = static_cast<uint16_t>(r.get(2));
   u.ue = static_cast<uint16_t>(r.get(2));
   u.seq = static_cast<uint32_t>(r.get(4));
+  u.net_us = static_cast<int64_t>(r.get(8));
   u.rssi_dbm = static_cast<int8_t>(r.get(1));
   if (!r.ok || r.i != r.n)
     return std::nullopt;
   return u;
+}
+
+/* CU -> DU: one DL PDU for a UE this DU serves (or has staged for a
+ * handover): `sn` is its number in the UE's CU-side DL stream, which runs on
+ * across handovers. The DU queues it and airs it in that UE's DL frames;
+ * the UE delivers each sn once, whichever DU it came through. DAPS
+ * duplicates a PDU to the source and the target. `epoch` names the stream
+ * (the CU's realtime clock in us when it created it, so a re-created stream
+ * or a restarted CU's is always newer): a DU takes a PDU only for a newer
+ * epoch than its queue's, or a newer sn in the same one, so a replayed
+ * datagram cannot displace live ones. */
+struct DownlinkPdu {
+  uint16_t du = 0;
+  uint16_t ue = 0;
+  uint64_t epoch = 0;
+  uint32_t sn = 0;
+  bool operator==(const DownlinkPdu &) const = default;
+};
+
+inline std::vector<uint8_t> encode_downlink(const DownlinkPdu &d, const Mac &mac) {
+  using namespace detail;
+  auto m = head(Type::Downlink);
+  put(m, d.du, 2);
+  put(m, d.ue, 2);
+  put(m, d.epoch, 8);
+  put(m, d.sn, 4);
+  return seal(std::move(m), mac);
+}
+
+inline std::optional<DownlinkPdu> decode_downlink(const uint8_t *p, size_t n, const Mac &mac) {
+  using namespace detail;
+  auto o = open(p, n, Type::Downlink, mac);
+  if (!o)
+    return std::nullopt;
+  Rd &r = *o;
+  DownlinkPdu d;
+  d.du = static_cast<uint16_t>(r.get(2));
+  d.ue = static_cast<uint16_t>(r.get(2));
+  d.epoch = r.get(8);
+  d.sn = static_cast<uint32_t>(r.get(4));
+  if (!r.ok || r.i != r.n)
+    return std::nullopt;
+  return d;
 }
 
 /* CU -> DU: the cells a DU's UEs should measure (their channel and TBTT
@@ -896,6 +1028,9 @@ public:
   }
   uint32_t applied_version() const { return applied_ ? applied_->version : 0; }
   uint32_t staged_version() const { return staged_ ? staged_->version : 0; }
+  /* The staged schedule (not yet on air): its positions are already taken
+   * for anything else this DU is asked to place (a handover arrival). */
+  const std::optional<Schedule> &staged() const { return staged_; }
   const std::optional<Schedule> &applied() const { return applied_; }
 
 private:

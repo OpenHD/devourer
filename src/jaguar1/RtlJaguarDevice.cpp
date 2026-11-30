@@ -1557,7 +1557,12 @@ size_t RtlJaguarDevice::build_tx_block(const uint8_t *packet, size_t length,
     rate_id = 9;
   }
 
-  SET_TX_DESC_BMC_8812(usb_frame, 1);
+  /* RTL8812A firmware copies BMC into the TX report. Derive it from addr1
+   * so unicast frames are reported correctly. Keep the 8814A/8821A behavior. */
+  const bool is_8812 = _eepromManager->version_id.ICType == CHIP_8812;
+  const bool group_address =
+      real_packet_length >= 10 && (packet[radiotap_length + 4] & 0x01);
+  SET_TX_DESC_BMC_8812(usb_frame, !is_8812 || group_address);
   SET_TX_DESC_RATE_ID_8812(usb_frame, static_cast<uint8_t>(rate_id));
 
   SET_TX_DESC_QUEUE_SEL_8812(usb_frame, 0x12);

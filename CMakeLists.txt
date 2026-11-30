@@ -754,7 +754,10 @@ add_executable(txdemo
     examples/tx/main.cpp
     examples/common/env_config.cpp
 )
-target_link_libraries(txdemo PUBLIC devourer PRIVATE PkgConfig::libusb Threads::Threads atomic)
+target_link_libraries(txdemo PUBLIC devourer PRIVATE PkgConfig::libusb Threads::Threads)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ANDROID OR MINGW)
+    target_link_libraries(txdemo PRIVATE atomic)
+endif()
 target_include_directories(txdemo PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/common)
 
 # examples/common/env_config.cpp headless: the env-var -> DeviceConfig map

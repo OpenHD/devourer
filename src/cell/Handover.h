@@ -41,6 +41,8 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <algorithm>
+#include <deque>
 #include <utility>
 #include <vector>
 
@@ -91,11 +93,13 @@ public:
 
   /* One evaluation. `serving` / `neigh` are the filtered measurements, each
    * with its validity. Returns the target cell when its condition has held
-   * for time-to-trigger (the best such neighbour), else nullopt. */
+   * for time-to-trigger, else nullopt. Only the STRONGEST neighbour meeting
+   * the condition can fire: a weaker one whose timer started first never
+   * wins over a stronger one still running its time-to-trigger. */
   std::optional<uint16_t> evaluate(std::optional<double> serving,
                                    const std::map<uint16_t, std::optional<double>> &neigh,
                                    int64_t now_ms) {
-    std::optional<uint16_t> best;
+    std::optional<uint16_t> best; /* the strongest neighbour holding the condition */
     double best_v = 0;
     for (const auto &kv : neigh) {
       const uint16_t cell = kv.first;
@@ -119,14 +123,16 @@ public:
         continue;
       }
       /* In the band between leave and enter the timer keeps running. */
-      if (now_ms - it->second >= cfg_.ttt_ms && (!best || n > best_v)) {
+      if (!best || n > best_v) {
         best = cell;
         best_v = n;
       }
     }
     for (auto it = since_.begin(); it != since_.end();) /* neighbours no longer reported */
       it = neigh.count(it->first) ? std::next(it) : since_.erase(it);
-    if (best && have_ho_ && now_ms - last_ho_ms_ < cfg_.min_dwell_ms)
+    if (!best || now_ms - since_.at(*best) < cfg_.ttt_ms)
+      return std::nullopt; /* the strongest has not held it long enough yet */
+    if (have_ho_ && now_ms - last_ho_ms_ < cfg_.min_dwell_ms)
       return std::nullopt; /* dwell: the timers keep running, nothing fires */
     return best;
   }
@@ -157,21 +163,27 @@ private:
 
 /* The filtered uplink quality per (cell, UE) one DU measures: its own UEs
  * (cell = its own id) and the other cells' it hears. RSSI and SNR each go
- * through an L3Filter; snapshot() lists only the valid (fresh) entries. */
+ * through an L3Filter, and so does EVM, from the frames that carry one;
+ * snapshot() lists only the valid (fresh) entries. */
 struct MeasEntry {
   uint16_t cell = 0, ue = 0;
   double rssi_dbm = 0, snr_db = 0;
   int64_t age_ms = 0; /* since the newest sample in it */
+  double evm_db = 0;  /* filtered EVM (dB, negative), when evm_valid */
+  bool evm_valid = false;
 };
 class MeasTable {
 public:
   explicit MeasTable(L3FilterConfig c = {}) : cfg_(c) {}
-  void update(uint16_t cell, uint16_t ue, double rssi_dbm, double snr_db, int64_t now_ms) {
+  void update(uint16_t cell, uint16_t ue, double rssi_dbm, double snr_db, int64_t now_ms,
+              std::optional<double> evm_db = std::nullopt) {
     auto it = m_.find({cell, ue});
     if (it == m_.end())
-      it = m_.emplace(std::make_pair(cell, ue), Pair{L3Filter(cfg_), L3Filter(cfg_)}).first;
+      it = m_.emplace(std::make_pair(cell, ue), Pair{L3Filter(cfg_), L3Filter(cfg_), L3Filter(cfg_)}).first;
     it->second.rssi.update(rssi_dbm, now_ms);
     it->second.snr.update(snr_db, now_ms);
+    if (evm_db)
+      it->second.evm.update(*evm_db, now_ms);
   }
   /* Valid entries now; entries stale for 5x stale_ms are forgotten. */
   std::vector<MeasEntry> snapshot(int64_t now_ms) {
@@ -181,9 +193,15 @@ public:
         it = m_.erase(it);
         continue;
       }
-      if (it->second.rssi.valid(now_ms))
-        v.push_back({it->first.first, it->first.second, it->second.rssi.value(),
-                     it->second.snr.value(), now_ms - it->second.rssi.last_ms()});
+      if (it->second.rssi.valid(now_ms)) {
+        MeasEntry e{it->first.first, it->first.second, it->second.rssi.value(), it->second.snr.value(),
+                    now_ms - it->second.rssi.last_ms()};
+        if (it->second.evm.valid(now_ms)) {
+          e.evm_db = it->second.evm.value();
+          e.evm_valid = true;
+        }
+        v.push_back(e);
+      }
       ++it;
     }
     return v;
@@ -191,7 +209,7 @@ public:
 
 private:
   struct Pair {
-    L3Filter rssi, snr;
+    L3Filter rssi, snr, evm;
   };
   L3FilterConfig cfg_;
   std::map<std::pair<uint16_t, uint16_t>, Pair> m_;
@@ -246,6 +264,126 @@ private:
   bool init_ = false;
   uint32_t top_ = 0;
   std::array<uint64_t, kWindow / 64> bits_{};
+};
+
+/* The UE's side of its DL stream (the CU's DL PDUs, F1 Downlink): each sn
+ * is delivered once, whichever DU it came through (DAPS duplicates them to
+ * the source and the target) and however often HARQ re-aired it. A jump
+ * past top marks the sns in between missing; a late copy recovers one. A
+ * run of missing sns counts as a GAP once its last sn is kReorder behind
+ * the newest (a late copy within that recovers it silently): the
+ * interruption a handover cost the downlink.
+ * Streams: `epoch` names one (F1.h DownlinkPdu). A newer epoch starts over
+ * (a re-created stream, a re-joined UE, a restarted CU); what was still
+ * pending of the old one is counted lost first, attributed to it. An older
+ * epoch is ignored (stale). Within a stream, a jump beyond kMaxJump (inside
+ * the dedup window) restarts the count the same way: no gap of thousands. */
+class DlStreamRx {
+public:
+  static constexpr uint32_t kReorder = 32;
+  static constexpr uint32_t kMaxJump = SeqDedup::kWindow - 1;
+  struct Gap {
+    uint32_t after_sn = 0;
+    uint32_t missing = 0;
+  };
+
+  bool accept(uint64_t epoch, uint32_t sn) {
+    if (have_epoch_ && epoch < epoch_) {
+      ++stale_;
+      return false;
+    }
+    if (!have_epoch_ || epoch > epoch_) {
+      flush();
+      dedup_ = SeqDedup{};
+      have_top_ = false;
+      have_epoch_ = true;
+      epoch_ = epoch;
+    }
+    if (!dedup_.accept(sn)) {
+      ++dups_;
+      return false;
+    }
+    ++delivered_;
+    if (!have_top_) {
+      have_top_ = true;
+      top_ = sn;
+      floor_ = sn;
+    } else if (auto m = std::find(missing_.begin(), missing_.end(), sn); m != missing_.end()) {
+      missing_.erase(m); /* a late copy: recovered */
+    } else {
+      const int32_t d = static_cast<int32_t>(sn - top_);
+      if (d > 0) {
+        if (static_cast<uint32_t>(d) > kMaxJump)
+          flush(); /* too far to track: what was pending is lost, no new holes */
+        else
+          for (uint32_t k = 1; k < static_cast<uint32_t>(d); ++k)
+            missing_.push_back(top_ + k);
+        top_ = sn;
+      }
+    }
+    confirm(false);
+    return true;
+  }
+  /* Gap runs confirmed since the last call. */
+  std::vector<Gap> take_gaps() { return std::exchange(gaps_, {}); }
+  uint64_t delivered() const { return delivered_; }
+  uint64_t duplicates() const { return dups_; }
+  uint64_t stale() const { return stale_; }
+  uint64_t missing_confirmed() const { return lost_; }
+  /* Confirmed plus still within the reorder window (at the end of a run). */
+  uint64_t missing_total() const { return lost_ + missing_.size(); }
+  std::optional<uint32_t> top() const { return have_top_ ? std::optional<uint32_t>(top_) : std::nullopt; }
+  /* What this UE holds, for a handover target (3GPP's PDCP status report):
+   * the stream, the newest sn delivered, which of the kReorder sns below it
+   * are still pending (bit i: top - 1 - i), the oldest sn still pending
+   * (`low`; top + 1 if none: a pending run stays until its LAST sn leaves the
+   * window, so it can reach further back than the bitmap), and the first sn
+   * tracked in this stream (`floor`: nothing below it is known here).
+   * Settled: [floor, low) outside the bitmap. */
+  struct Status {
+    uint64_t epoch = 0;
+    uint32_t top = 0;
+    uint32_t missing = 0;
+    uint32_t low = 0;
+    uint32_t floor = 0;
+  };
+  std::optional<Status> status() const {
+    if (!have_top_)
+      return std::nullopt;
+    Status s{epoch_, top_, 0, missing_.empty() ? top_ + 1 : missing_.front(), floor_};
+    for (uint32_t sn : missing_) {
+      const uint32_t d = top_ - sn;
+      if (d >= 1 && d <= kReorder)
+        s.missing |= 1u << (d - 1);
+    }
+    return s;
+  }
+
+private:
+  /* Runs in serial order (missing_ is: holes are appended as top moves on),
+   * so a run across the 32-bit wrap is one run. */
+  void confirm(bool all) {
+    while (!missing_.empty()) {
+      const uint32_t first = missing_.front();
+      uint32_t n = 1;
+      while (n < missing_.size() && missing_[n] == first + n)
+        ++n;
+      if (!all && static_cast<int32_t>(top_ - (first + n - 1)) <= static_cast<int32_t>(kReorder))
+        break;
+      missing_.erase(missing_.begin(), missing_.begin() + n);
+      lost_ += n;
+      gaps_.push_back({first - 1, n});
+    }
+  }
+  void flush() { confirm(true); }
+  SeqDedup dedup_;
+  bool have_epoch_ = false, have_top_ = false;
+  uint64_t epoch_ = 0;
+  uint32_t top_ = 0;
+  uint32_t floor_ = 0; /* the first sn of this stream taken */
+  std::deque<uint32_t> missing_; /* serial order */
+  std::vector<Gap> gaps_;
+  uint64_t delivered_ = 0, dups_ = 0, stale_ = 0, lost_ = 0;
 };
 
 /* The CU's uplink delivery for DAPS: every DU that hears a UE's uplink
@@ -354,6 +492,21 @@ private:
  * superframe boundary. */
 inline uint32_t ul_seq_from_network_time(int64_t t_net_us, int64_t period_us) {
   return static_cast<uint32_t>(t_net_us / period_us);
+}
+
+/* DAPS across channels: a copy of a UE's uplink heard by ANOTHER cell's DU
+ * may have been sent later in the superframe (a sequential-DAPS visit to the
+ * target's channel, after the UE's own uplink slot), not at its slot. Its seq
+ * is that of the UE's last uplink-slot instant at or before the reception:
+ * the slot is at `phase_us + ul_start_us` of every superframe of its serving
+ * cell (network time). `early_us` absorbs a copy heard slightly BEFORE the
+ * slot instant (timing advance), so a copy at the slot itself maps there too. */
+inline uint32_t ul_seq_for_copy(int64_t t_net_us, int64_t phase_us, int64_t ul_start_us, int64_t period_us,
+                                int64_t early_us = 5000) {
+  const int64_t off = phase_us + ul_start_us;
+  const int64_t x = t_net_us + early_us - off;
+  const int64_t k = (x >= 0 ? x : x - period_us + 1) / period_us; /* floor */
+  return ul_seq_from_network_time(k * period_us + off, period_us);
 }
 
 } /* namespace devourer::cell */

@@ -41,8 +41,14 @@ jobs:
           # push upstream workflow changes, and importing them would also let
           # upstream redefine jobs that run with this fork's credentials.
           if ! git merge-base --is-ancestor upstream/master HEAD; then
-            git merge --no-commit --no-ff upstream/master
-            git restore --source=HEAD --staged --worktree .github/workflows
+            if ! git merge --no-commit --no-ff upstream/master; then
+              git rev-parse --verify --quiet MERGE_HEAD >/dev/null || exit 1
+            fi
+            git restore --source=HEAD --staged --worktree -- .github/workflows
+            if [[ -n $(git ls-files --unmerged) ]]; then
+              git diff --name-only --diff-filter=U
+              exit 1
+            fi
             git commit --no-edit
           fi
           git push origin HEAD:master

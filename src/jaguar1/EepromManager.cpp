@@ -1561,10 +1561,8 @@ void EepromManager::rtw_dump_cur_efuse() {
 #define RTL_EEPROM_ID 0x8129
 
 void EepromManager::Hal_EfuseParseIDCode8812A() {
-  u16 EEPROMId;
-
-  /* Checl 0x8129 again for making sure autoload status!! */
-  EEPROMId = ReadLE2Byte(&efuse_eeprom_data);
+  const u16 EEPROMId = efuse_eeprom_data[0] |
+                       (static_cast<u16>(efuse_eeprom_data[1]) << 8);
   if (EEPROMId != RTL_EEPROM_ID) {
     _logger->error("EEPROM ID({:x}) is invalid!!\n", EEPROMId);
     _device.AutoloadFailFlag = true;

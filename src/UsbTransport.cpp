@@ -1460,7 +1460,7 @@ int UsbTransport::tx_sync_data(uint8_t ep, uint8_t *packet, size_t length,
   // Video bursts can keep the FIFO busy longer than the per-chip 20 ms
   // default. Keep a finite bound for shutdown and let the caller recover a
   // genuinely stuck radio instead of cancelling healthy bursts.
-  if (timeout_ms > 0) timeout_ms = std::max(timeout_ms, 200);
+  if (timeout_ms > 0) timeout_ms = (std::max)(timeout_ms, 200);
   return tx_sync(ep, packet, length, timeout_ms);
 }
 

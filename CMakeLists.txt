@@ -37,13 +37,15 @@ option(DEVOURER_KESTREL_8852C "RTL8852CU / 8832CU (Kestrel 11ax, G6)"           
 # RTL8821CE on the Jaguar2 HAL) and the AX HAXI TXBD/WD-page + RXQ/RPQ rings
 # (the RTL8852CE on the Kestrel HAL). Each plane compiles with its chip group,
 # so DEVOURER_PCIE=ON needs at least one of DEVOURER_JAGUAR2_8821C /
-# DEVOURER_KESTREL_8852C. Other HalMAC PCIe parts (RTL8822BE / RTL8822CE)
-# could ride the 88xx rings with per-chip HAL gates; the RTL8852BE is refused
-# (its PCIe power sequence and single-BDRAM table are unported); Jaguar1 PCIe
+# DEVOURER_KESTREL_8852C. The RTL8822BE (Jaguar2, DEVOURER_JAGUAR2_8822B) and
+# RTL8822CE (Jaguar3, DEVOURER_JAGUAR3_8822C) ride the same 88xx rings behind
+# their HALs' is_usb() gates; the RTL8852BE (DEVOURER_KESTREL_8852B) is the
+# AX plane's second ring engine
+# (7 channels, its own register bank); Jaguar1 PCIe
 # parts (RTL8812AE/8821AE) CANNOT — pre-HalMAC silicon with the older
 # rtlwifi-style own-bit descriptor DMA, a different engine.
 # OFF by default — libusb-only builds are bit-identical.
-option(DEVOURER_PCIE          "PCIe transport via vfio-pci (Linux; RTL8821CE, RTL8852CE)"  OFF)
+option(DEVOURER_PCIE          "PCIe transport via vfio-pci (Linux; RTL8821CE, RTL8822BE, RTL8822CE, RTL8852BE, RTL8852CE)"  OFF)
 # MediaTek MT7612U / MT7662U — the first non-Realtek part. Compiles the
 # src/mt7612u subtree (its own C++ library with a C ABI, landed unwired in #412)
 # into libdevourer along with Mt7612uRadio, the IRadio backend WiFiDriver
@@ -113,14 +115,16 @@ if(DEVOURER_PCIE)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(FATAL_ERROR "DEVOURER_PCIE=ON requires Linux (vfio-pci).")
     endif()
-    if(NOT DEVOURER_JAGUAR2_8821C AND NOT DEVOURER_KESTREL_8852C)
+    if(NOT DEVOURER_JAGUAR2_8821C AND NOT DEVOURER_JAGUAR2_8822B
+       AND NOT DEVOURER_JAGUAR3_8822C AND NOT DEVOURER_KESTREL_8852B
+       AND NOT DEVOURER_KESTREL_8852C)
         message(FATAL_ERROR
-            "DEVOURER_PCIE=ON requires DEVOURER_JAGUAR2_8821C=ON (RTL8821CE, the "
-            "88xx buffer-descriptor DMA plane) or DEVOURER_KESTREL_8852C=ON "
-            "(RTL8852CE, the AX HAXI DMA plane) — a PCIe build without either "
-            "has no usable chip. Not an architectural limit for the HalMAC "
-            "families — RTL8822BE (Jaguar2) / RTL8822CE (Jaguar3) could reuse "
-            "the 88xx rings with per-chip HAL gates. Jaguar1 PCIe parts "
+            "DEVOURER_PCIE=ON requires DEVOURER_JAGUAR2_8821C=ON (RTL8821CE), "
+            "DEVOURER_JAGUAR2_8822B=ON (RTL8822BE) or DEVOURER_JAGUAR3_8822C=ON "
+            "(RTL8822CE) — all on the 88xx buffer-descriptor DMA plane — or "
+            "DEVOURER_KESTREL_8852B=ON / DEVOURER_KESTREL_8852C=ON (RTL8852BE / "
+            "RTL8852CE, the AX DMA plane) — a PCIe build without any of them has "
+            "no usable chip. Jaguar1 PCIe parts "
             "(RTL8812AE/8821AE) are out of reach of this transport: pre-HalMAC "
             "silicon with rtlwifi-style own-bit descriptor DMA, a different "
             "engine entirely.")
@@ -422,10 +426,10 @@ if(DEVOURER_PCIE)
     target_sources(devourer PRIVATE
         src/PcieTransport.cpp src/PcieTransport.h src/PcieDmaPlane.h
         src/PcieDmaUtil.h)
-    if(DEVOURER_JAGUAR2_8821C)
+    if(DEVOURER_JAGUAR2_8821C OR DEVOURER_JAGUAR2_8822B OR DEVOURER_JAGUAR3_8822C)
         target_sources(devourer PRIVATE src/PcieDma88xx.cpp src/PcieDma88xx.h)
     endif()
-    if(DEVOURER_KESTREL_8852C)
+    if(DEVOURER_KESTREL_8852B OR DEVOURER_KESTREL_8852C)
         target_sources(devourer PRIVATE src/PcieDmaAx.cpp src/PcieDmaAx.h)
     endif()
     target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_PCIE=1)
@@ -620,7 +624,7 @@ if(DEVOURER_KESTREL)
 endif()
 
 
-# pcieprobe — staged PCIe bring-up driver for the RTL8821CE / RTL8852CE
+# pcieprobe — staged PCIe bring-up driver for the RTL8821CE / RTL8822BE / RTL8822CE / RTL8852BE / RTL8852CE
 # milestones (id/MMIO sanity -> power-on + EFUSE -> firmware download). rxdemo's
 # DEVOURER_PCIE_BDF branch is the full-RX consumer; this probe validates the
 # layers below it one at a time. Linux/vfio only.
@@ -682,6 +686,15 @@ if(DEVOURER_KESTREL)
     target_link_libraries(kestrelprobe PUBLIC devourer PRIVATE PkgConfig::libusb)
     # DeviceSession.h (shared teardown-order holder) lives in examples/common/.
     target_include_directories(kestrelprobe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/common)
+endif()
+
+# cellcaps — print the AdapterCaps that gate a cell node (USB or, with
+# DEVOURER_PCIE, vfio PCIe). examples/common/radio_open.h selects the radio;
+# a POSIX bench tool (libusb + _exit), like the other radio_open probes.
+if(NOT WIN32)
+    add_executable(cellcaps examples/cellcaps/main.cpp examples/common/env_config.cpp)
+    target_link_libraries(cellcaps PUBLIC devourer PRIVATE PkgConfig::libusb)
+    target_include_directories(cellcaps PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/common)
 endif()
 
 # rtl8733bprobe — staged USB bring-up prober for the RTL8733B (HALMAC 87xx),
@@ -1286,6 +1299,9 @@ add_test(NAME receipt_roundtrip COMMAND ReceiptSelftest)
 add_executable(NoiseFloorMathSelftest tests/noise_floor_math_selftest.cpp)
 target_include_directories(NoiseFloorMathSelftest PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src)
+# Standalone like NhmEnvMathSelftest below: the header's absolute NHM table is
+# an inline constexpr variable, which MSVC rejects below /std:c++17.
+target_compile_features(NoiseFloorMathSelftest PRIVATE cxx_std_20)
 
 add_test(NAME noise_floor_math COMMAND NoiseFloorMathSelftest)
 
@@ -1312,6 +1328,12 @@ target_include_directories(NhmEnvMathSelftest PRIVATE
 target_compile_features(NhmEnvMathSelftest PRIVATE cxx_std_20)
 
 add_test(NAME nhm_env_math COMMAND NhmEnvMathSelftest)
+
+# Headless guard for the busy-NHM register composers (src/jaguar3/NhmBusyMath.h)
+# and the absolute threshold table they program (src/NoiseFloorMath.h).
+add_executable(NhmBusySelftest tests/nhm_busy_selftest.cpp)
+target_link_libraries(NhmBusySelftest PRIVATE devourer)
+add_test(NAME nhm_busy_math COMMAND NhmBusySelftest)
 
 # Headless guard for the vendor-neutral ChannelBusy conversions (src/RxSense.h):
 # the Realtek RxEnergy reduction and the MediaTek channel-timer ratio. Pure
@@ -1813,6 +1835,21 @@ add_executable(TxQueueSelftest tests/txqueue_selftest.cpp)
 target_link_libraries(TxQueueSelftest PRIVATE devourer)
 target_include_directories(TxQueueSelftest PRIVATE src)
 add_test(NAME txqueue_map COMMAND TxQueueSelftest)
+
+# Headless guard for the monitor RX filter knobs (src/RxFilter.h): the RCR
+# and RXFLTMAP1 values drop_ctrl / own_addr_only produce, and that the
+# defaults leave both as the monitor setups always wrote them.
+add_executable(RxFilterSelftest tests/rx_filter_selftest.cpp)
+target_link_libraries(RxFilterSelftest PRIVATE devourer)
+target_include_directories(RxFilterSelftest PRIVATE src)
+add_test(NAME rx_filter COMMAND RxFilterSelftest)
+
+# Headless guard for the AC-queue register arithmetic (src/AcTxQueue.h) behind
+# DeviceConfig::Tx::be_fast_retry / ac_lifetime_us.
+add_executable(AcTxQueueSelftest tests/ac_tx_queue_selftest.cpp)
+target_link_libraries(AcTxQueueSelftest PRIVATE devourer PkgConfig::libusb)
+target_include_directories(AcTxQueueSelftest PRIVATE src)
+add_test(NAME ac_tx_queue COMMAND AcTxQueueSelftest)
 
 # Headless guard for the beamforming-report decoder (src/BfReportDecode.h) — the
 # LSB-first Givens-angle unpacking + per-tone variance behind sense. It

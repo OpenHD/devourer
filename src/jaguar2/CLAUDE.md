@@ -2,8 +2,8 @@
 
 Deep per-generation facts for this subtree, loaded alongside the root
 CLAUDE.md. Chips: RTL8822BU / RTL8812BU (chip-id `0x0a`) and RTL8811CU /
-RTL8821CU (chip 8821C, chip-id `0x09`); the RTL8821CE (PCIe) rides this same
-HAL through `PcieTransport`.
+RTL8821CU (chip 8821C, chip-id `0x09`); the RTL8821CE and RTL8822BE (PCIe)
+ride this same HAL through `PcieTransport` (see **PCIe** below).
 
 ## HAL layout
 
@@ -18,12 +18,62 @@ Jaguar1 (shared `PhyTableLoader`).
 
 ## Chip facts
 
+- **PCIe (RTL8821CE, RTL8822BE)**: both dies ride `PcieDma88xx` unchanged
+  (the 8822B's ring register map and BD geometry are the 8821C's); the port
+  is HAL gates on `is_usb()`, with rtw88 v6.12 `rtw8821c.c`/`rtw8822b.c`/
+  `pci.c` as the reference. Shared: `hci_setup()` per bring-up attempt before
+  `pre_init_system_cfg` (the power sequence clears `0x300/0x301`), `0x74[8]`
+  instead of the USB-page `0xFE5B` write, no `init_usb_cfg`, MGQ → EXQ with
+  the extra-queue pages the die's PCIe page table gives it (8821CE 14,
+  8822BE 64), the `PFM_WOWL` poll-retry, the EFUSE MAC at logical `0xD0`
+  (`rtw8821ce_efuse` == `rtw8822be_efuse`; USB keeps it at `0x107`).
+  Per-die: `kPwrOn/Off8821cPcie` vs `kPwrOn/Off8822bPcie` (the 8822B keeps
+  its cut-C `0x10A8..AA` and `0x29/0x24/0xAF` tail, drops the USB `0x20[0]`
+  + 1 ms, `0x00[5]`, `0xFF0A/B`, `0xFF1A`, `0x10C3` rows), and the
+  interface-PHY MDIO table (`pcie_phy_cfg(cut)`): the 8821C's one
+  cut-independent write, the 8822B's twenty cut-C rows (a cut-D unit, the
+  lab's HP module, writes none). The completion-timeout disable is
+  8821CE-only (rtw88), left on for the 8822BE.
+  Teardown on PCIe runs `pcie_quiesce` (`Stop()` and the destructor) —
+  the card-disable sequence is what stops the RX DMA engine; the why is at
+  the function. The 8822B's interface-PHY MDIO rows are cut-C-gated and run
+  before the first power-on (the cut reads on the unpowered MAC).
+  Measured 8822BE (one HP `103c:831b` module, cut D, j6412-1) vs an
+  RTL8852CE on the same host over PCIe as the witness, 6M, 10,000
+  frames/cell (`tests/pcie_8822ce_onair.sh --witness-bdf`): ch36 witness→BE
+  94.0%, BE→witness 99.8%, hop 36/40/44 with the witness on each channel
+  33.4 / 33.4 / 32.9%; ch6 78.2% / 97.0% (repeat 79.0% / 96.6%), hop
+  1/6/11 31.6 / 32.2 / 32.6% (repeat 31.8 / 32.4 / 32.6%).
+  `tests/pcie_rx_smoke.py` 1395/938 ambient beacons on ch6/ch36, 0 CRC
+  fails; 0 AER errors on this card. One module, one witness, one rate: the
+  BE's own receive side is the weaker leg (94% on a quiet ch36 against the
+  8822CE's 99% in the same harness shape, 78% on a busy ch6) — an antenna
+  or module figure as much as a chip one, unmeasured beyond this pair — and
+  the 8821CE was not re-run after the teardown change (its host was off the
+  network).
 - **5/10 MHz narrowband on both variants**: a baseband ADC/DAC re-clock
   packed into BB `0x8ac`; the RF stays in 20 MHz mode; applied as an
-  end-of-bring-up retune. The 8822B RF synth only re-latches on an RF18
-  *value edge*, so the narrowband path writes RF18 twice — same-value
-  rewrites do nothing; see the `set_channel_bw` NB branch and
-  `docs/narrowband.md`.
+  end-of-bring-up retune. The 8822B RF synth only reliably re-latches on a
+  change of RF18's *channel byte*, so any write that keeps the byte
+  (narrowband, or a width change on the same centre channel such as
+  40@34 -> 20@36) writes RF18 twice — same-byte rewrites are not reliably
+  applied, even with new BW bits; see the RF18 edge in `set_channel_bw`,
+  `docs/narrowband.md` and `tests/width_relatch_rxcheck.cpp`.
+  `set_channel_bw` also clears RF18 bit 15 (the LCK trigger) from its read:
+  after `do_lck` the read can still show it, and writing it back kicks a
+  stray LC calibration; `fast_retune` clears it from its compose cache for
+  the same reason. `fast_set_bandwidth` edges RF18 in both directions, and
+  its cached RF18 / centre channel follow a software `fast_retune` hop (a
+  firmware hop invalidates them) — `tests/fast_bw_after_hop_rxcheck.cpp`.
+  The 8822B narrowband entry has **no BB reset** (the vendor routine has
+  none): one placed after the RF18 edge undoes the re-latch in most switches
+  (RX sees no in-band power, TX airs nothing decodable, every register reads
+  back right), and with none the SDR-measured TX lobe is unchanged — table
+  in `docs/narrowband.md`, check with `tests/nb_toggle_rxcheck.cpp`. The
+  8821C path still resets after its RF18 write; on the one configuration
+  measured (an RTL8821CE, 2.4 GHz, direct bring-up) reset last / first /
+  absent all decode every bring-up. A runtime switch, 5 GHz and the USB
+  8811CU/8821CU are untested.
 - 5 MHz at 5 GHz is CFO-limited: subcarrier spacing shrinks 4× and a
   far-offset TX/RX crystal pair syncs bimodally per bring-up — at 2.4 GHz
   the same pair is stable (`tests/narrowband_cross_rx.sh` header).
@@ -112,6 +162,20 @@ Jaguar1 (shared `PhyTableLoader`).
   so 20 vs 40 MHz and airtime are not separated. The vendor's 0x4E0 write
   after an always-on-section access (`usbctrl_vendorreq`, rtw88
   `rtw_usb_reg_sec`) is not ported and was not tested as a cause.
+- **BE retries back off; MGMT's do not.** Power-on REG_EDCA_BE_PARAM reads
+  `0x0000a42b`: TXOP limit already 0 (the backend never writes BE), CW
+  15..1023. With the peer not ACKing (RTL8812BU, MCS4, retry 16) a BE
+  frame's 17 airings took 63.8 ms against 8.4 ms on MGMT, all from the
+  window doubling; `be_fast_retry` brought it to 9.2 ms. The knob semantics
+  live in `DeviceConfig::Tx` (`data_on_be`, `be_fast_retry`,
+  `ac_lifetime_us`). Here: applied on the 8822B with three bulk-OUT
+  endpoints only (`ac_queue_ok`, `AdapterCaps::tx_ac_lifetime_ok`), from
+  both `Init` and `InitWrite`; the 8821C logs that it is not applied.
+  Measured on one 8812BU sending to an MT7612U, ch 100, near field, against
+  stock master: a peer that never ACKs, delivered age max 1.18 s stock and
+  with the knobs off, 68.8 ms at `ac_lifetime_us=68000`, 20.8 ms at 20000
+  (all three knobs on). Saturated MCS2 steady state 14.1-14.2 Mbit/s stock
+  and knobs off, 13.0 with the knobs on: the price of the bound.
 
 ## TX power
 

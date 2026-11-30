@@ -1,4 +1,5 @@
 #include "HalJaguar2.h"
+#include "RxFilter.h"
 
 #include <algorithm>
 #include <chrono>
@@ -138,8 +139,8 @@ const PwrCfg kPwrOff8821cUsb[] = {
 };
 
 #if defined(DEVOURER_HAVE_PCIE)
-/* PCIe (RTL8821CE) power sequences, transcribed from the in-tree rtw88
- * rtw8821c.c tables (v6.12 — the driver proven on this exact silicon), keeping
+/* PCIe power sequences, transcribed from the in-tree rtw88 tables (v6.12 —
+ * the driver proven on this exact silicon). RTL8821CE from rtw8821c.c, keeping
  * the PCI- and ALL-interface rows and dropping USB/SDIO-only steps. The
  * PCI-only enable rows gate the PCIe reference clock/power (0x75[0] toggle
  * around the 0x06[1] poll, 0x74[5], 0x22[1] clear, 0x62/0x61 bit dance) —
@@ -166,6 +167,58 @@ const PwrCfg kPwrOn8821cPcie[] = {
      static_cast<uint8_t>(B(7) | B(6) | B(5))},
     {0x0061, PC_WRITE, static_cast<uint8_t>(B(7) | B(6) | B(5)), 0},
     {0x007C, PC_WRITE, B(1), 0},
+    {0, PC_END, 0, 0},
+};
+
+/* RTL8822BE: rtw88 rtw8822b.c PCI + ALL rows. Beside the common PCIe gates
+ * (0x300/0x301 ring regs cleared pre-power, 0x75[0] toggled around the
+ * 0x06[1] poll, 0x74[5]) this die keeps the cut-C 0x10A8..AA writes and the
+ * 0x29/0x24/0xAF tail the USB table has; the USB-only 0x4A, 0x20[0]+1 ms,
+ * 0x00[5], 0xFF0A/B, 0xFF1A and 0x10C3 rows are absent. */
+const PwrCfg kPwrOn8822bPcie[] = {
+    /* --- card-disable -> card-emulation --- */
+    {0x0005, PC_WRITE, static_cast<uint8_t>(B(3) | B(4) | B(7)), 0},
+    {0x0300, PC_WRITE, 0xFF, 0},
+    {0x0301, PC_WRITE, 0xFF, 0},
+    /* --- card-emulation -> active --- */
+    {0x0012, PC_WRITE, B(1), 0},
+    {0x0012, PC_WRITE, B(0), B(0)},
+    {0x0005, PC_WRITE, static_cast<uint8_t>(B(4) | B(3) | B(2)), 0},
+    {0x0075, PC_WRITE, B(0), B(0)},
+    {0x0006, PC_POLL, B(1), B(1)},
+    {0x0075, PC_WRITE, B(0), 0},
+    {0x0006, PC_WRITE, B(0), B(0)},
+    {0x0005, PC_WRITE, B(7), 0},
+    {0x0005, PC_WRITE, static_cast<uint8_t>(B(4) | B(3)), 0},
+    {0x0005, PC_WRITE, B(0), B(0)},
+    {0x0005, PC_POLL, B(0), 0},
+    {0x0020, PC_WRITE, B(3), B(3)},
+    {0x10A8, PC_WRITE, 0xFF, 0},
+    {0x10A9, PC_WRITE, 0xFF, 0xef},
+    {0x10AA, PC_WRITE, 0xFF, 0x0c},
+    {0x0029, PC_WRITE, 0xFF, 0xF9},
+    {0x0024, PC_WRITE, B(2), 0},
+    {0x0074, PC_WRITE, B(5), B(5)},
+    {0x00AF, PC_WRITE, B(5), B(5)},
+    {0, PC_END, 0, 0},
+};
+
+const PwrCfg kPwrOff8822bPcie[] = {
+    /* --- active -> card-emulation --- */
+    {0x0093, PC_WRITE, B(3), 0},
+    {0x001F, PC_WRITE, 0xFF, 0},
+    {0x00EF, PC_WRITE, 0xFF, 0},
+    {0x0049, PC_WRITE, B(1), 0},
+    {0x0006, PC_WRITE, B(0), B(0)},
+    {0x0002, PC_WRITE, B(1), 0},
+    {0x0005, PC_WRITE, B(1), B(1)},
+    {0x0005, PC_POLL, B(1), 0},
+    {0x0020, PC_WRITE, B(3), 0},
+    /* --- card-emulation -> card-disable --- */
+    {0x0067, PC_WRITE, B(5), 0},
+    {0x0005, PC_WRITE, B(2), B(2)},
+    {0x0081, PC_WRITE, static_cast<uint8_t>(B(7) | B(6)), 0},
+    {0x0090, PC_WRITE, B(1), 0},
     {0, PC_END, 0, 0},
 };
 
@@ -235,7 +288,8 @@ void HalJaguar2::power_off() {
       _variant == ChipVariant::C8821C ? kPwrOff8821cUsb : kPwrOff8822bUsb;
 #if defined(DEVOURER_HAVE_PCIE)
   if (!_device.is_usb())
-    seq = kPwrOff8821cPcie; /* only the 8821CE exists on PCIe */
+    seq = _variant == ChipVariant::C8821C ? kPwrOff8821cPcie
+                                          : kPwrOff8822bPcie;
 #endif
   run_pwr_seq(_device, seq, /*poll_max=*/2000, /*poll_fatal=*/false);
   _logger->info("Jaguar2: power-off (card-disable) sequence applied");
@@ -247,7 +301,8 @@ void HalJaguar2::power_on() {
       _variant == ChipVariant::C8821C ? kPwrOn8821cUsb : kPwrOn8822bUsb;
 #if defined(DEVOURER_HAVE_PCIE)
   if (!_device.is_usb())
-    seq = kPwrOn8821cPcie;
+    seq = _variant == ChipVariant::C8821C ? kPwrOn8821cPcie
+                                          : kPwrOn8822bPcie;
 #endif
   run_pwr_seq(_device, seq, /*poll_max=*/5000, /*poll_fatal=*/true);
   _logger->info("Jaguar2: power-on sequence complete (card active)");
@@ -350,7 +405,10 @@ uint8_t HalJaguar2::efuse_logical_byte(uint16_t off) {
 }
 
 bool HalJaguar2::perm_mac(uint8_t out[6]) {
-  constexpr uint16_t kMacOff = 0x107; /* EEPROM_MAC_ADDR_8822BU == _8821CU */
+  /* The EFUSE's per-interface section: USB keeps the MAC at logical 0x107
+   * (EEPROM_MAC_ADDR_8822BU == _8821CU), the PCIe layout at 0xD0
+   * (rtw8821ce_efuse == rtw8822be_efuse). */
+  const uint16_t kMacOff = _device.is_usb() ? 0x107 : 0x00D0;
   if (out == nullptr)
     return false;
   for (int i = 0; i < 6; ++i)
@@ -926,7 +984,11 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
   (void)rfe_type;
 
   uint32_t rf18 = rf_read(0, 0x18);
-  rf18 &= ~((1u << 18) | (1u << 17) | 0xffu); /* clear band/MASKBYTE0 */
+  const bool same_cch = (rf18 & 0xffu) == cch; /* see the RF18 edge below */
+  /* Clear band/MASKBYTE0 and bit 15, the LCK trigger: after do_lck the read
+   * can still show it set, and writing it back (on both paths, outside
+   * do_lck's RTK/standby bracket) would kick a fresh LC calibration. */
+  rf18 &= ~((1u << 18) | (1u << 17) | (1u << 15) | 0xffu);
   rf18 |= cch;
 
   if (g2) {
@@ -1043,6 +1105,13 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
     _device.phy_set_bb_reg(0x08ac, 0xffffffff, v8ac);
     _device.phy_set_bb_reg(0x08c4, (1u << 30), 0x0); /* ADC buffer clock */
     _device.phy_set_bb_reg(0x08c8, (1u << 31), 0x1);
+    /* No BB reset here, as in the vendor routine. One used to follow the
+     * RF18 edge below (carried over from Jaguar3, which needs it) and undid
+     * the synth's re-latch in most switches: the receiver then saw no
+     * in-band power at all — NHM at its floor and zero CCA under a strong
+     * co-channel transmitter — with every register reading back correct.
+     * Without it the TX lobe, adjacent-channel power and RX are unchanged
+     * (docs/narrowband.md). */
     rf18 |= (1u << 11) | (1u << 10); /* RF stays 20M */
     /* config_phydm_switch_band_8822b CCK-block trio (the 8821C path has it in
      * its band block; the 8822B port never carried it). At 5G the CCK block
@@ -1078,16 +1147,23 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
   if (g2)
     rf18 &= 0x00060cffu;
 
-  /* 5/10 MHz: the RF synth only re-latches its internal channel state on an
-   * RF18 VALUE EDGE — a same-value rewrite does nothing, and after the
-   * baseband ADC/DAC re-clock the RF stays latched to pre-re-clock internals
-   * (RX deaf, TX invalid). The kernel never hits this because its flow always
-   * tunes through a channel/band change around a bandwidth switch; devourer's
-   * end-of-bring-up narrowband re-clock rewrites RF18 with the identical
-   * value. Force the edge: intermediate write with a different channel byte,
-   * then the real value. Isolated by golden-init replay bisection down to
-   * exactly this write pair (23300 vs 9 NB frames on the bench). */
-  if (bw == 5 || bw == 6) {
+  /* The RF synth only reliably re-latches its internal channel state on a
+   * change of RF18's CHANNEL BYTE — a rewrite with the same byte is not
+   * reliably applied, even when the BW bits [11:10] change. The kernel never
+   * hits this because its flow always tunes through a channel/band change
+   * around a bandwidth switch.
+   *  - 5/10 MHz: after the baseband ADC/DAC re-clock the RF stays latched to
+   *    pre-re-clock internals (RX deaf, TX invalid); devourer's end-of-bring-up
+   *    narrowband re-clock rewrites RF18 with the identical value. Isolated by
+   *    golden-init replay bisection down to exactly this write pair (23300 vs
+   *    9 NB frames on the bench).
+   *  - A width change on the same centre channel (40 MHz at primary 34 ->
+   *    20 MHz on 36: centre 36 both times, and the reverse) writes new BW
+   *    bits under the same byte; RX then intermittently goes partly or fully
+   *    deaf (tests/width_relatch_rxcheck.cpp).
+   * Force the edge: intermediate write with a different channel byte, then
+   * the real value. A real channel change is its own edge and skips it. */
+  if (bw == 5 || bw == 6 || same_cch) {
     const uint32_t rf18_alt = (rf18 & ~0xffu) | (cch == 1 ? 2u : 1u);
     rf_write(0, 0x18, rf18_alt);
     if (r2t2r)
@@ -1147,13 +1223,6 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
   /* phydm_spur_calibration_8822b — reset the NBI/CSI notch state, and on the
    * chip's own spur channels PSD-detect + notch (vendor switch_channel tail). */
   spur_calibration(channel, cch, bw);
-
-  /* 5/10 MHz: BB reset (MAC 0x0 BIT16 toggle — the same _iqk_bb_reset_8822b
-   * mechanism) so the DAC/DFE relatch at the new sample rate. Hardware-taught
-   * on Jaguar3 (RadioManagementJaguar3::set_bandwidth_dividers): without it
-   * the re-clock doesn't take. */
-  if (bw == 5 || bw == 6)
-    bb_reset();
 
   /* phydm_config_kfree — per-channel-group efuse TX gain trim, applied by the
    * vendor after every channel/BW set. Group-keyed, so FastRetune (intra-band
@@ -1340,7 +1409,8 @@ bool HalJaguar2::fast_set_bandwidth(uint8_t bw) {
       _device.phy_set_bb_reg(0x0814, 0x0000FC00, 34);
     }
     /* RF18 re-latch edge (the 8822B narrowband requirement) then the real
-     * value — both write-only from the cached rf18, no RF read. */
+     * value — both write-only from the cached rf18, no RF read. No BB reset:
+     * see set_channel_bw. */
     const uint32_t rf18 = _fbw_rf18;
     const uint32_t rf18_alt = (rf18 & ~0xffu) | (_fbw_cch == 1 ? 2u : 1u);
     rf_write(0, 0x18, rf18_alt);
@@ -1351,14 +1421,20 @@ bool HalJaguar2::fast_set_bandwidth(uint8_t bw) {
       rf_write(1, 0x18, rf18);
     rf_set(0, 0xb8, (1u << 19), 0);
     rf_set(0, 0xb8, (1u << 19), 1);
-    bb_reset(); /* relatch the DAC/DFE at the new sample rate */
   } else {
     /* narrowband -> 20 MHz: restore the cached 20 MHz 0x8ac + ADC buffer clock
-     * (exactly the CHANNEL_WIDTH_20 branch; no edge / no bb_reset, matching the
-     * full path). */
+     * (exactly the CHANNEL_WIDTH_20 branch; no bb_reset). RF18 keeps its
+     * value across NB, but the synth still has to re-latch after the re-clock
+     * back: written without a channel-byte edge, 20 MHz RX comes back deaf
+     * about half the time (tests/fast_bw_after_hop_rxcheck.cpp, from == to).
+     * So edge it, as the full path does for every same-byte write. */
     _device.phy_set_bb_reg(0x08ac, 0xffffffff, _fbw_8ac_20m);
     _device.phy_set_bb_reg(0x08c4, (1u << 30), 0x1);
     const uint32_t rf18 = _fbw_rf18;
+    const uint32_t rf18_alt = (rf18 & ~0xffu) | (_fbw_cch == 1 ? 2u : 1u);
+    rf_write(0, 0x18, rf18_alt);
+    if (r2t2r)
+      rf_write(1, 0x18, rf18_alt);
     rf_write(0, 0x18, rf18);
     if (r2t2r)
       rf_write(1, 0x18, rf18);
@@ -1500,6 +1576,10 @@ bool HalJaguar2::fast_retune(uint8_t channel, uint8_t bw,
     _last_rf_be = -1;
     _last_df18 = -1;
     _last_cck_key = -1;
+    /* ...and the RF18 fast_set_bandwidth would replay: the firmware wrote
+     * its own (and, in mode 2, possibly another band's). Decline the fast
+     * toggle until a full set re-captures it. */
+    _fbw_cache_valid = false;
     _last_tuned_ch = channel;
     DVR_DEBUG(_logger, "Jaguar2: fw fast retune -> ch {} (central {})",
               channel, cch);
@@ -1536,6 +1616,12 @@ bool HalJaguar2::fast_retune(uint8_t channel, uint8_t bw,
   }
   prof.mark("prime");
   uint32_t rf18 = _rf18_cache & ~((1u << 18) | (1u << 17) | 0xffu);
+  /* 8822B: bit 15 is the LCK trigger, and a read taken after do_lck (the
+   * prime above, or fw_switch_confirm's) can still show it set. Composed
+   * into the cache it would ride every hop of the epoch and kick an LC
+   * calibration each time — same hazard set_channel_bw clears. */
+  if (!c8821)
+    rf18 &= ~(1u << 15);
   rf18 |= cch;
 
   /* Channel-keyed constants, written only when their bucket moves (the caches
@@ -1648,6 +1734,16 @@ bool HalJaguar2::fast_retune(uint8_t channel, uint8_t bw,
   if (!c8821 && r2t2r)
     rf_write(1, 0x18, rf18);
   _rf18_cache = rf18; /* refresh so the next hop merges into what we wrote */
+  /* fast_set_bandwidth replays the RF18 and centre channel of the channel the
+   * radio is on, so a hop has to move them with it — otherwise a bandwidth
+   * toggle after a hop writes the previous channel's RF18 back and retunes
+   * the synth there. The band never changes here, so _fbw_g2 holds; at
+   * 40/80 MHz the value carries those BW bits, where fast_set_bandwidth
+   * declines anyway. */
+  if (!c8821) {
+    _fbw_rf18 = rf18;
+    _fbw_cch = cch;
+  }
   prof.mark("rf18");
 
   /* No per-hop RX kick. The vendor switch_channel tail (8822B RF 0xb8 +
@@ -2657,7 +2753,12 @@ void HalJaguar2::enable_rx() {
    * MAC->USB delivery works and only clean-decode is marginal. */
   if (_cfg.rx.keep_corrupted)
     rcr |= (1u << 8) | (1u << 9);
+  rcr = devourer::monitor_rcr(rcr, _cfg.rx);
   _device.rtw_write32(0x0608, rcr);
+  /* RXFLTMAP1 stays as bring-up left it (8822B reset value 0x0FFF, 8821C
+   * 0xFFFF from MAC init) unless rx.drop_ctrl closes it. */
+  if (_cfg.rx.drop_ctrl)
+    _device.rtw_write16(0x06A2 /* REG_RXFLTMAP1 */, 0x0000);
 
   /* Interim fixed IGI (initial gain) until the phydm DIG thread is ported: the
    * BB/AGC table default leaves IGI too low, so the RX drowns in false alarms

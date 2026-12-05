@@ -40,6 +40,9 @@ void RadioManagementJaguar3::set_channel_bwmode(uint8_t channel,
    * 40 MHz frame lands on the lower 40 of the block. */
   const bool is40 = (bwmode == CHANNEL_WIDTH_40);
   const bool is80 = (bwmode == CHANNEL_WIDTH_80);
+  const bool narrow = bwmode == CHANNEL_WIDTH_5 || bwmode == CHANNEL_WIDTH_10;
+  const bool restore_8822e = _variant == ChipVariant::C8822E &&
+                            _narrowband_active && !narrow;
   uint8_t central, pri;
   central_and_pri(channel, channel_offset, bwmode, central, pri);
 
@@ -216,6 +219,11 @@ void RadioManagementJaguar3::set_channel_bwmode(uint8_t channel,
   if (_variant == ChipVariant::C8822E)
     spur_eliminate_8822e(central, bwmode);
 
+  /* The full retune resets the shared BB dividers above. Restore the
+   * 8822E-specific MAC clock and PHY settings before latching the new width. */
+  if (restore_8822e)
+    set_bandwidth_extras_8822e(bwmode);
+
   /* phydm_bb_reset_8822c: toggle the BB reset (MAC reg 0x0 BIT16, 1->0->1) to
    * (re)start the receiver after channel/BW config — the kernel does this after
    * every switch_channel; without it the RX engine never runs. */
@@ -237,15 +245,17 @@ void RadioManagementJaguar3::set_channel_bwmode(uint8_t channel,
    * ("fix dac fifo error after TXCK setting"): 40/80 MHz change the TX clock,
    * so reset the DAC FIFO for vendor parity. 8822e only (its AFE DACK-bank soft
    * reset); the 8822c has its own path. */
-  if ((is40 || is80) && _variant == ChipVariant::C8822E)
+  if (restore_8822e || ((is40 || is80) && _variant == ChipVariant::C8822E))
     dack_soft_rst_8822e();
 
   _logger->info("Jaguar3: central ch {} / {} MHz set (RF18=0x{:05x}) + BB reset",
                 central, is80 ? 80 : is40 ? 40 : 20, rf18);
 
   /* For 5/10 MHz: channel is now tuned at 20 MHz; re-clock the baseband. */
-  if (bwmode == CHANNEL_WIDTH_5 || bwmode == CHANNEL_WIDTH_10)
+  if (narrow)
     set_bandwidth_dividers(bwmode);
+  else
+    _narrowband_active = false;
 
   if (_cfg.debug.dump_canary)
     DumpCanary();
@@ -1160,59 +1170,8 @@ void RadioManagementJaguar3::set_bandwidth_dividers(ChannelWidth_t bwmode) {
   _device.phy_set_bb_reg(R_CLK_DIV_8822C, 0x00000700, dac);   /* 0x9b4[10:8] */
   _device.phy_set_bb_reg(R_CLK_DIV_8822C, 0x00700000, adc);   /* 0x9b4[22:20] */
 
-  if (is_e) {
-    /* halmac cfg_mac_clk_88xx — the MAC-side half of the narrowband re-clock:
-     * MAC clock select at REG_AFE_CTRL1 0x24[21:20] (0=80M, 2=20M, 3=the
-     * dedicated 20M_BW_5 mode) + the TSF/EDCA microsecond-tick clocks
-     * (0x55c/0x638, in MHz). The vendor applies this for BW5/BW10 on every
-     * Jaguar3; the SDR-validated 8822c NB path works without it, so it is
-     * applied on the 8822e only, where 5 MHz TX never reaches the air without
-     * the 20M_BW_5 MAC mode. */
-    uint8_t clk_sel, ustime;
-    if (bwmode == CHANNEL_WIDTH_5)       { clk_sel = 3; ustime = 20; }
-    else if (bwmode == CHANNEL_WIDTH_10) { clk_sel = 2; ustime = 20; }
-    else                                 { clk_sel = 0; ustime = 80; }
-    uint32_t afe = _device.rtw_read32(0x24);
-    afe = (afe & ~((1u << 20) | (1u << 21))) |
-          (static_cast<uint32_t>(clk_sel) << 20);
-    _device.rtw_write32(0x24, afe);
-    _device.rtw_write8(0x55c, ustime);
-    _device.rtw_write8(0x638, ustime);
-
-    /* config_phydm_switch_bandwidth_8822e narrowband extras the 8822c recipe
-     * doesn't have: CFR (crest-factor reduction) params + TX triangular-shape
-     * spectrum shaping OFF for 5/10 MHz; the 20 MHz restore re-applies the
-     * band-dependent shaping (phydm_tx_triangular_shap_cfg_8822e). */
-    if (bwmode == CHANNEL_WIDTH_5 || bwmode == CHANNEL_WIDTH_10) {
-      _device.phy_set_bb_reg(0xa74, 1u << 31, 0x0);
-      _device.phy_set_bb_reg(0xa74, 0x3ff, 0x15);
-      _device.phy_set_bb_reg(0xa74, 0xffc00, 0x13);
-      _device.phy_set_bb_reg(0x808, 0x70, 0x1);
-      _device.phy_set_bb_reg(0x80c, 0xf, 0x5);
-      _device.phy_set_bb_reg(0x81c, 0xff, 0x0);
-      _device.phy_set_bb_reg(0x81c, 0xf000000, 0x0);
-      _device.phy_set_bb_reg(0x8a0, 0xf0000000, 0x0);
-    } else {
-      const bool is_2g = (_last_channel != 0 && _last_channel <= 14);
-      _device.phy_set_bb_reg(0xa74, 1u << 31, 0x1);
-      _device.phy_set_bb_reg(0x808, 0x70, 0x3);
-      if (is_2g) {
-        _device.phy_set_bb_reg(0xa74, 0x3ff, 0x15);
-        _device.phy_set_bb_reg(0xa74, 0xffc00, 0x13);
-        _device.phy_set_bb_reg(0x80c, 0xf, 0x5);
-        _device.phy_set_bb_reg(0x81c, 0xff, 0xff);
-        _device.phy_set_bb_reg(0x81c, 0xf000000, 0x0);
-        _device.phy_set_bb_reg(0x8a0, 0xf0000000, 0xb);
-      } else {
-        _device.phy_set_bb_reg(0xa74, 0x3ff, 0x3f);
-        _device.phy_set_bb_reg(0xa74, 0xffc00, 0x3f);
-        _device.phy_set_bb_reg(0x80c, 0xf, 0x8);
-        _device.phy_set_bb_reg(0x81c, 0xff, 0x55);
-        _device.phy_set_bb_reg(0x81c, 0xf000000, 0x7);
-        _device.phy_set_bb_reg(0x8a0, 0xf0000000, 0x0);
-      }
-    }
-  }
+  if (is_e)
+    set_bandwidth_extras_8822e(bwmode);
 
   /* phydm_bb_reset: toggle MAC 0x0 BIT16 (1->0->1) so the receiver/DFE
    * relatches at the new sample rate — without it the re-clock doesn't take. */
@@ -1235,11 +1194,68 @@ void RadioManagementJaguar3::set_bandwidth_dividers(ChannelWidth_t bwmode) {
     dack_soft_rst_8822e();
   }
 
+  _narrowband_active =
+      bwmode == CHANNEL_WIDTH_5 || bwmode == CHANNEL_WIDTH_10;
+
   const char *name = bwmode == CHANNEL_WIDTH_10  ? "10 MHz"
                      : bwmode == CHANNEL_WIDTH_5 ? "5 MHz"
                                                  : "20 MHz";
   _logger->info("Jaguar3: baseband re-clocked to {} (small_bw={} DAC={} ADC={} "
                 "DFIR=0x{:03x})", name, small_bw, dac, adc, dfir);
+}
+
+void RadioManagementJaguar3::set_bandwidth_extras_8822e(ChannelWidth_t bwmode) {
+  /* halmac cfg_mac_clk_88xx — the MAC-side half of the narrowband re-clock:
+   * MAC clock select at REG_AFE_CTRL1 0x24[21:20] (0=80M, 2=20M, 3=the
+   * dedicated 20M_BW_5 mode) + the TSF/EDCA microsecond-tick clocks
+   * (0x55c/0x638, in MHz). The vendor applies this for BW5/BW10 on every
+   * Jaguar3; the SDR-validated 8822c NB path works without it, so it is
+   * applied on the 8822e only, where 5 MHz TX never reaches the air without
+   * the 20M_BW_5 MAC mode. */
+  uint8_t clk_sel, ustime;
+  if (bwmode == CHANNEL_WIDTH_5)       { clk_sel = 3; ustime = 20; }
+  else if (bwmode == CHANNEL_WIDTH_10) { clk_sel = 2; ustime = 20; }
+  else                                 { clk_sel = 0; ustime = 80; }
+  uint32_t afe = _device.rtw_read32(0x24);
+  afe = (afe & ~((1u << 20) | (1u << 21))) |
+        (static_cast<uint32_t>(clk_sel) << 20);
+  _device.rtw_write32(0x24, afe);
+  _device.rtw_write8(0x55c, ustime);
+  _device.rtw_write8(0x638, ustime);
+
+  /* config_phydm_switch_bandwidth_8822e narrowband extras the 8822c recipe
+   * doesn't have: CFR (crest-factor reduction) params + TX triangular-shape
+   * spectrum shaping OFF for 5/10 MHz; the 20 MHz restore re-applies the
+   * band-dependent shaping (phydm_tx_triangular_shap_cfg_8822e). */
+  if (bwmode == CHANNEL_WIDTH_5 || bwmode == CHANNEL_WIDTH_10) {
+    _device.phy_set_bb_reg(0xa74, 1u << 31, 0x0);
+    _device.phy_set_bb_reg(0xa74, 0x3ff, 0x15);
+    _device.phy_set_bb_reg(0xa74, 0xffc00, 0x13);
+    _device.phy_set_bb_reg(0x808, 0x70, 0x1);
+    _device.phy_set_bb_reg(0x80c, 0xf, 0x5);
+    _device.phy_set_bb_reg(0x81c, 0xff, 0x0);
+    _device.phy_set_bb_reg(0x81c, 0xf000000, 0x0);
+    _device.phy_set_bb_reg(0x8a0, 0xf0000000, 0x0);
+  } else {
+    const bool is_2g = (_last_channel != 0 && _last_channel <= 14);
+    _device.phy_set_bb_reg(0xa74, 1u << 31, 0x1);
+    _device.phy_set_bb_reg(0x808, 0x70, 0x3);
+    if (is_2g) {
+      _device.phy_set_bb_reg(0xa74, 0x3ff, 0x15);
+      _device.phy_set_bb_reg(0xa74, 0xffc00, 0x13);
+      _device.phy_set_bb_reg(0x80c, 0xf, 0x5);
+      _device.phy_set_bb_reg(0x81c, 0xff, 0xff);
+      _device.phy_set_bb_reg(0x81c, 0xf000000, 0x0);
+      _device.phy_set_bb_reg(0x8a0, 0xf0000000, 0xb);
+    } else {
+      _device.phy_set_bb_reg(0xa74, 0x3ff, 0x3f);
+      _device.phy_set_bb_reg(0xa74, 0xffc00, 0x3f);
+      _device.phy_set_bb_reg(0x80c, 0xf, 0x8);
+      _device.phy_set_bb_reg(0x81c, 0xff, 0x55);
+      _device.phy_set_bb_reg(0x81c, 0xf000000, 0x7);
+      _device.phy_set_bb_reg(0x8a0, 0xf0000000, 0x0);
+    }
+  }
 }
 
 /* halrf_write_check_afe_8822e: an AFE write must be confirmed (the bank reads

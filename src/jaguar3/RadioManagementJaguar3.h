@@ -189,10 +189,13 @@ private:
    * bracket. */
   void apply_rxbb(ChannelWidth_t bwmode);
 
+  void set_bandwidth_extras_8822e(ChannelWidth_t bwmode);
+
   RtlAdapter _device;
   devourer::DeviceConfig _cfg; /* dump_canary / hop_prof / nb_dac / tx rf_bw */
   Logger_t _logger;
   ChipVariant _variant;
+  bool _narrowband_active = false;
   uint8_t _last_channel = 0; /* set by set_channel_bwmode; 0 = not yet tuned */
   bool _warned_uncharacterized = false; /* one-shot extended-channel warning */
 

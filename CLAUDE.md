@@ -4,7 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with
 code in this repository. It holds **cross-cutting** facts only. Deep subtree
 facts live in nested `CLAUDE.md` files, auto-loaded when working there:
 `src/{jaguar1,jaguar2,jaguar3,kestrel,rtl8733b}/` for per-generation registers,
-descriptors and per-chip mechanisms; `src/hopset/` for keyed FHSS and the
+descriptors and per-chip mechanisms; `src/{mt7612u,mt76x0u,mt76usb}/` for the
+MediaTek backends and the USB transport they share; `src/hopset/` for keyed FHSS and the
 adaptive hopset; `src/chanmig/` for channel migration; `src/sensing/` for the
 device-touching survey executor; `src/sta/` for the device-free 802.11
 station core. Add new facts to the
@@ -77,6 +78,19 @@ construction from the `SYS_CFG2` chip-id (Kestrel: PID-first):
   are refused outright. Scope, one-unit validation record and the
   deferred matrix: `docs/rtl8733b.md`.
 
+Two opt-in MediaTek backends sit beside them, dispatched on USB VID:PID
+before any Realtek chip-id read (`src/WiFiDriver.cpp`; the one id both list,
+`7392:b711`, is routed on `MT_ASIC_VERSION` by `src/MediatekProbe.h`). Each is
+a libusb C library with a C ABI plus an `IRadio` class, ported from the
+kernel's mt76, and both sit on one USB transport, `src/mt76usb/` (EP0
+register access, sync transfers, the async rings):
+
+- **MT7612U** (`src/mt7612u/`, `DEVOURER_MT7612U`): MT7612U / MT7662U, 2T2R
+  11ac, TX and RX, AP mode. `docs/mt7612u.md`.
+- **MT76x0U** (`src/mt76x0u/`, `DEVOURER_MT76X0U`): MT7610U / MT7630U /
+  MT7650U, 1T1R 11ac, **receive-only** (monitor capture), 20/40 MHz.
+  `docs/mt76x0u.md`.
+
 Naming traps: **RTL8821AU is Jaguar1** (not Jaguar2, despite the Jaguar2
 RTL8821C's similar name); RTL8822**B**U (Jaguar2) ≠ RTL8822**C**U (Jaguar3);
 the TP-Link TX50UH is RTL8832**C**U (8852C-family) despite lab lore calling it
@@ -84,18 +98,27 @@ the TP-Link TX50UH is RTL8832**C**U (8852C-family) despite lab lore calling it
 supported, RTL8733B**S** is the SDIO sibling and has no transport here. Full
 chip / bench-throughput table: README **Supported hardware**.
 
-**PCIe** (`DEVOURER_PCIE=ON`, Linux-only, default OFF): two parts ride their
+**PCIe** (`DEVOURER_PCIE=ON`, Linux-only, default OFF): five parts ride their
 USB siblings' HALs unchanged through one vfio-pci transport
 (`src/PcieTransport.{h,cpp}`: BAR2 MMIO registers, the caller owns vfio like
-it owns libusb). The RTL8821CE (PCIe 8821CU) is the Jaguar2 HAL over the
-88xx buffer-descriptor DMA rings (`src/PcieDma88xx.cpp`); the RTL8852CE
-(PCIe 8852CU, `10ec:c852`) is the Kestrel HAL over the AX HAXI plane
-(`src/PcieDmaAx.cpp`: 13 TXBD rings, WD pages + addr_info over a per-page
-payload bounce, CH12 fwcmd slots for FWDL/H2C, RXQ/RPQ rings with
-release-report page recycling — the rtw89 host contract, since the vendor
-USB drop ships no PCIe ring driver). `Open()` picks the plane from the PCI
-device id; the factory dispatches `c852` before reading the Jaguar chip-id,
-and refuses the RTL8852BE (`b852`, power sequence unported). USB and PCIe are
+it owns libusb). The RTL8821CE (PCIe 8821CU) and RTL8822BE (PCIe 8822BU,
+`10ec:b822`, chip-id `0x0a`) are the Jaguar2 HAL and the RTL8822CE (PCIe
+8822CU, `10ec:c822`, chip-id `0x13`) the Jaguar3 HAL, all over the same 88xx
+buffer-descriptor DMA rings (`src/PcieDma88xx.cpp` — the three dies share
+the ring register map and BD geometry, so only the HAL-side `is_usb()` gates
+differ: power sequence, queue map, interface-PHY MDIO table, EFUSE MAC
+offset — `src/jaguar2/CLAUDE.md`, `src/jaguar3/CLAUDE.md`); the RTL8852CE
+(PCIe 8852CU, `10ec:c852`) and RTL8852BE (PCIe 8852BU, `10ec:b852`) are
+the Kestrel HAL over the AX plane (`src/PcieDmaAx.cpp`, one class for the
+two dies' ring engines: the 8852C's HAXI with 13 TXBD rings and 32-byte WD
+bodies, the 8852B's older engine with 7 rings, its own register bank and
+24-byte WD bodies; WD pages + addr_info over a per-page payload bounce, CH12
+fwcmd slots for FWDL/H2C, RXQ/RPQ rings with release-report page recycling —
+the rtw89 host byte formats, since neither vendor USB drop ships its PCIe
+ring driver; the MAC-side PCIe sequences are the vendor mac_ax's,
+`src/kestrel/CLAUDE.md`). `Open()` picks the plane from the PCI device id;
+the factory dispatches `c852`/`b852` before reading the Jaguar chip-id
+(`0x09`/`0x0a` → Jaguar2, `0x13` → Jaguar3). USB and PCIe are
 independent transports behind `devourer::ITransport` (`src/Transport.h`);
 the bus-neutral `RtlAdapter` forwards to whichever it was built with. The
 bus-specific bring-up steps gate on `is_usb()` or ride `hci_setup()` — the
@@ -135,9 +158,11 @@ Per-chip options, all default ON: `DEVOURER_JAGUAR1`, `DEVOURER_8814` (requires
 JAGUAR1), `DEVOURER_JAGUAR2_8822B`, `DEVOURER_JAGUAR2_8821C`,
 `DEVOURER_JAGUAR3_8822C`, `DEVOURER_JAGUAR3_8822E`, `DEVOURER_8733B`,
 `DEVOURER_KESTREL_8852B`, `DEVOURER_KESTREL_8852C`.
-`DEVOURER_PCIE` (default OFF, Linux-only, requires
-JAGUAR2_8821C) adds the vfio-pci transport + `pcieprobe`; OFF builds are
-byte-identical to before it existed. Turning groups off drops their firmware
+`DEVOURER_PCIE` (default OFF, Linux-only, requires at least one of
+JAGUAR2_8821C / JAGUAR2_8822B / JAGUAR3_8822C / KESTREL_8852B /
+KESTREL_8852C) adds the
+vfio-pci transport +
+`pcieprobe`; OFF builds are byte-identical to before it existed. Turning groups off drops their firmware
 blobs + PHY tables (an 8812AU-only `rxdemo` is ~1.6 MB vs ~6.3 MB all-on — the
 verbatim-vendored Kestrel halbb/halrf plane dominates the difference).
 Configure fails on no-chip-selected or 8814-without-JAGUAR1. Each group
@@ -299,6 +324,9 @@ those are the ones listed below.
   unbounded). Exits through the ordinary `Stop()` path once N frames have been
   submitted, so first-light and regression captures get a clean teardown
   instead of a killed timed flood.
+- `DEVOURER_TX_VIA_INIT=<ms>` — txdemo brings the chip up through `Init()`
+  instead of `InitWrite()` before injecting; contract and backend limits at
+  its comment in `examples/tx/main.cpp`, harness `tests/ac_lifetime_onair.sh`.
 - `DEVOURER_TX_BEACON_TU=N` — txdemo arms a hardware TBTT beacon at N TU
   before injecting, on Jaguar2/3 only (unset/`0` = off); contract at its
   comment in
@@ -663,8 +691,10 @@ Generation-agnostic core in `src/` (always compiled; depends on no HAL):
   TA); the device RX loops are untouched.
 
 Per-backend HALs are self-contained under `src/jaguar1/`, `src/jaguar2/`,
-`src/jaguar3/`, `src/kestrel/`, `src/rtl8733b/`; each subtree's `CLAUDE.md`
-maps its files, strategy seams and chip-specific mechanisms.
+`src/jaguar3/`, `src/kestrel/`, `src/rtl8733b/`, `src/mt7612u/`,
+`src/mt76x0u/` (the two MediaTek subtrees share `src/mt76usb/`); each
+subtree's `CLAUDE.md` maps its files, strategy seams and chip-specific
+mechanisms.
 
 `hal/` holds vendor headers and tables. The per-chip PHY/limit tables and most
 firmware blobs are **generated** by `tools/extract_*.py` (check `tools/` for

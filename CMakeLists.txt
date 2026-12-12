@@ -37,13 +37,15 @@ option(DEVOURER_KESTREL_8852C "RTL8852CU / 8832CU (Kestrel 11ax, G6)"           
 # RTL8821CE on the Jaguar2 HAL) and the AX HAXI TXBD/WD-page + RXQ/RPQ rings
 # (the RTL8852CE on the Kestrel HAL). Each plane compiles with its chip group,
 # so DEVOURER_PCIE=ON needs at least one of DEVOURER_JAGUAR2_8821C /
-# DEVOURER_KESTREL_8852C. Other HalMAC PCIe parts (RTL8822BE / RTL8822CE)
-# could ride the 88xx rings with per-chip HAL gates; the RTL8852BE is refused
-# (its PCIe power sequence and single-BDRAM table are unported); Jaguar1 PCIe
+# DEVOURER_KESTREL_8852C. The RTL8822BE (Jaguar2, DEVOURER_JAGUAR2_8822B) and
+# RTL8822CE (Jaguar3, DEVOURER_JAGUAR3_8822C) ride the same 88xx rings behind
+# their HALs' is_usb() gates; the RTL8852BE (DEVOURER_KESTREL_8852B) is the
+# AX plane's second ring engine
+# (7 channels, its own register bank); Jaguar1 PCIe
 # parts (RTL8812AE/8821AE) CANNOT — pre-HalMAC silicon with the older
 # rtlwifi-style own-bit descriptor DMA, a different engine.
 # OFF by default — libusb-only builds are bit-identical.
-option(DEVOURER_PCIE          "PCIe transport via vfio-pci (Linux; RTL8821CE, RTL8852CE)"  OFF)
+option(DEVOURER_PCIE          "PCIe transport via vfio-pci (Linux; RTL8821CE, RTL8822BE, RTL8822CE, RTL8852BE, RTL8852CE)"  OFF)
 # MediaTek MT7612U / MT7662U — the first non-Realtek part. Compiles the
 # src/mt7612u subtree (its own C++ library with a C ABI, landed unwired in #412)
 # into libdevourer along with Mt7612uRadio, the IRadio backend WiFiDriver
@@ -58,6 +60,15 @@ option(DEVOURER_PCIE          "PCIe transport via vfio-pci (Linux; RTL8821CE, RT
 # gate, which is unconditional: with it OFF, such an adapter is refused rather
 # than misdetected as Realtek.
 option(DEVOURER_MT7612U       "MediaTek MT7612U / MT7662U (2T2R 11ac USB)"      OFF)
+# MediaTek MT7610U / MT7630U / MT7650U (the mt76x0 MAC, 1T1R 11ac USB). Compiles
+# the src/mt76x0u subtree into libdevourer along with Mt76x0uRadio. RECEIVE-ONLY
+# by design (monitor capture): bring-up (cold and warm), 20/40 MHz channel set
+# with calibration, and the RX ring, measured against the kernel's mt76x0u on
+# the same adapter (docs/mt76x0u.md). OFF by default; like DEVOURER_MT7612U it
+# counts as chip support in the "No chip support selected" check below, and the
+# factory's MediaTek id gate stays unconditional: with this OFF an MT76x0U
+# adapter is refused by name.
+option(DEVOURER_MT76X0U       "MediaTek MT7610U / MT7630U / MT7650U (1T1R 11ac USB, receive-only)" OFF)
 
 # Compile-time diagnostics floor (src/logger.h). Calls below the floor —
 # including their argument expressions at DVR_TRACE/DVR_DEBUG sites — compile
@@ -102,25 +113,28 @@ endif()
 if(NOT DEVOURER_JAGUAR1 AND NOT DEVOURER_JAGUAR2 AND NOT DEVOURER_JAGUAR3
    AND NOT DEVOURER_8733B
    AND NOT DEVOURER_KESTREL
-   AND NOT DEVOURER_MT7612U)
+   AND NOT DEVOURER_MT7612U
+   AND NOT DEVOURER_MT76X0U)
     message(FATAL_ERROR
         "No chip support selected. Enable at least one of DEVOURER_JAGUAR1 / "
         "DEVOURER_JAGUAR2_8822B / DEVOURER_JAGUAR2_8821C / DEVOURER_JAGUAR3_8822C "
         "/ DEVOURER_JAGUAR3_8822E / DEVOURER_8733B / DEVOURER_KESTREL_8852B "
-        "/ DEVOURER_KESTREL_8852C.")
+        "/ DEVOURER_KESTREL_8852C / DEVOURER_MT7612U / DEVOURER_MT76X0U.")
 endif()
 if(DEVOURER_PCIE)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(FATAL_ERROR "DEVOURER_PCIE=ON requires Linux (vfio-pci).")
     endif()
-    if(NOT DEVOURER_JAGUAR2_8821C AND NOT DEVOURER_KESTREL_8852C)
+    if(NOT DEVOURER_JAGUAR2_8821C AND NOT DEVOURER_JAGUAR2_8822B
+       AND NOT DEVOURER_JAGUAR3_8822C AND NOT DEVOURER_KESTREL_8852B
+       AND NOT DEVOURER_KESTREL_8852C)
         message(FATAL_ERROR
-            "DEVOURER_PCIE=ON requires DEVOURER_JAGUAR2_8821C=ON (RTL8821CE, the "
-            "88xx buffer-descriptor DMA plane) or DEVOURER_KESTREL_8852C=ON "
-            "(RTL8852CE, the AX HAXI DMA plane) — a PCIe build without either "
-            "has no usable chip. Not an architectural limit for the HalMAC "
-            "families — RTL8822BE (Jaguar2) / RTL8822CE (Jaguar3) could reuse "
-            "the 88xx rings with per-chip HAL gates. Jaguar1 PCIe parts "
+            "DEVOURER_PCIE=ON requires DEVOURER_JAGUAR2_8821C=ON (RTL8821CE), "
+            "DEVOURER_JAGUAR2_8822B=ON (RTL8822BE) or DEVOURER_JAGUAR3_8822C=ON "
+            "(RTL8822CE) — all on the 88xx buffer-descriptor DMA plane — or "
+            "DEVOURER_KESTREL_8852B=ON / DEVOURER_KESTREL_8852C=ON (RTL8852BE / "
+            "RTL8852CE, the AX DMA plane) — a PCIe build without any of them has "
+            "no usable chip. Jaguar1 PCIe parts "
             "(RTL8812AE/8821AE) are out of reach of this transport: pre-HalMAC "
             "silicon with rtlwifi-style own-bit descriptor DMA, a different "
             "engine entirely.")
@@ -373,6 +387,16 @@ if(DEVOURER_JAGUAR2_8821C)
     target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_JAGUAR2_8821C=1)
 endif()
 
+# --- MediaTek USB transport (shared) ---
+# The USB transport both MediaTek backends share (src/mt76usb): compiled once
+# when either is on.
+if(DEVOURER_MT7612U OR DEVOURER_MT76X0U)
+    target_sources(devourer PRIVATE
+        src/mt76usb/usb.cpp
+        src/mt76usb/ring.cpp
+        src/mt76usb/mt76usb.h)
+endif()
+
 # --- MediaTek MT7612U (MT7662 MAC) ---
 # Note the option gates only the COMPILE. Mt7612uUsbIds.h is header-only and is
 # included unconditionally by WiFiDriver.cpp, so a default OFF build still
@@ -417,15 +441,47 @@ if(DEVOURER_MT7612U)
     target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_MT7612U=1)
 endif()
 
+# --- MediaTek MT76x0U (mt76x0 MAC: MT7610U / MT7630U / MT7650U) ---
+# Same shape as the MT7612U subtree above: self-contained, libusb directly, C
+# ABI in include/mt76x0u/mt76x0u.h. Its internal symbols carry an mt0_ prefix
+# (mt7612u's are mt_) so both subtrees link into one libdevourer.
+# Mt76x0uUsbIds.h and ../MediatekProbe.h are header-only and compiled
+# unconditionally by WiFiDriver.cpp.
+if(DEVOURER_MT76X0U)
+    target_sources(devourer PRIVATE
+        src/mt76x0u/async.cpp
+        src/mt76x0u/chan.cpp
+        src/mt76x0u/eeprom.cpp
+        src/mt76x0u/fw.cpp
+        src/mt76x0u/init.cpp
+        src/mt76x0u/mac.cpp
+        src/mt76x0u/mcu.cpp
+        src/mt76x0u/phy.cpp
+        src/mt76x0u/rx.cpp
+        src/mt76x0u/usb.cpp
+        src/mt76x0u/Mt76x0uRadio.cpp src/mt76x0u/Mt76x0uRadio.h
+        src/mt76x0u/Mt76x0uMapping.h
+        src/mt76x0u/internal.h
+        src/mt76x0u/initvals.h
+        src/mt76x0u/phy.h
+        src/mt76x0u/regs.h
+        src/mt76x0u/Mt76x0uUsbIds.h)  # listed for IDEs; compiled unconditionally
+    target_include_directories(devourer PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u)
+    target_include_directories(devourer PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u/include)
+    target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_MT76X0U=1)
+endif()
+
 # --- PCIe transport (vfio-pci; see src/PcieTransport.h) ---
 if(DEVOURER_PCIE)
     target_sources(devourer PRIVATE
         src/PcieTransport.cpp src/PcieTransport.h src/PcieDmaPlane.h
         src/PcieDmaUtil.h)
-    if(DEVOURER_JAGUAR2_8821C)
+    if(DEVOURER_JAGUAR2_8821C OR DEVOURER_JAGUAR2_8822B OR DEVOURER_JAGUAR3_8822C)
         target_sources(devourer PRIVATE src/PcieDma88xx.cpp src/PcieDma88xx.h)
     endif()
-    if(DEVOURER_KESTREL_8852C)
+    if(DEVOURER_KESTREL_8852B OR DEVOURER_KESTREL_8852C)
         target_sources(devourer PRIVATE src/PcieDmaAx.cpp src/PcieDmaAx.h)
     endif()
     target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_PCIE=1)
@@ -620,7 +676,7 @@ if(DEVOURER_KESTREL)
 endif()
 
 
-# pcieprobe — staged PCIe bring-up driver for the RTL8821CE / RTL8852CE
+# pcieprobe — staged PCIe bring-up driver for the RTL8821CE / RTL8822BE / RTL8822CE / RTL8852BE / RTL8852CE
 # milestones (id/MMIO sanity -> power-on + EFUSE -> firmware download). rxdemo's
 # DEVOURER_PCIE_BDF branch is the full-RX consumer; this probe validates the
 # layers below it one at a time. Linux/vfio only.
@@ -684,6 +740,15 @@ if(DEVOURER_KESTREL)
     target_include_directories(kestrelprobe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/common)
 endif()
 
+# cellcaps — print the AdapterCaps that gate a cell node (USB or, with
+# DEVOURER_PCIE, vfio PCIe). examples/common/radio_open.h selects the radio;
+# a POSIX bench tool (libusb + _exit), like the other radio_open probes.
+if(NOT WIN32)
+    add_executable(cellcaps examples/cellcaps/main.cpp examples/common/env_config.cpp)
+    target_link_libraries(cellcaps PUBLIC devourer PRIVATE PkgConfig::libusb)
+    target_include_directories(cellcaps PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/common)
+endif()
+
 # rtl8733bprobe — staged USB bring-up prober for the RTL8733B (HALMAC 87xx),
 # the pcieprobe/kestrelprobe sibling: identity -> power-on + EFUSE -> firmware
 # -> MAC/PHY -> TSSI audit stages, used alongside normal factory dispatch. It
@@ -721,6 +786,18 @@ if(DEVOURER_MT7612U AND UNIX)
     target_link_libraries(mt7612uprobe PRIVATE devourer PkgConfig::libusb)
     target_include_directories(mt7612uprobe PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/mt7612u)
+endif()
+
+# mt76x0u_recover — the MT76x0U reset probe (tools/mt76x0u_recover.cpp): one
+# step per argument against the C library and its internal header. Built here
+# so CI compiles it against internal.h rather than letting it rot as a
+# hand-built tool.
+if(DEVOURER_MT76X0U)
+    add_executable(mt76x0u_recover tools/mt76x0u_recover.cpp)
+    target_link_libraries(mt76x0u_recover PRIVATE devourer PkgConfig::libusb)
+    target_include_directories(mt76x0u_recover PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u/include)
 endif()
 
 # reglat — register round-trip latency microbench (USB ctrl-xfer vs PCIe MMIO).
@@ -914,6 +991,16 @@ add_executable(CcaGatesProbe
 target_include_directories(CcaGatesProbe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/common)
 target_link_libraries(CcaGatesProbe PUBLIC devourer PRIVATE PkgConfig::libusb)
 
+# The in-tree caller for IRtlRadio::SetWideTxIgiFloor and GetTxQueuePages:
+# floods a 40 MHz tune and walks the floor, reporting rate, failed sends,
+# witness RX and the PUB TX queue's fill per step.
+# Needs hardware, so a tool rather than an add_test.
+add_executable(IgiFloorProbe
+    tests/igi_floor_probe.cpp
+)
+target_include_directories(IgiFloorProbe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/common)
+target_link_libraries(IgiFloorProbe PUBLIC devourer PRIVATE PkgConfig::libusb)
+
 # On-air driver for IRadio::ArmChannelBusy, through the public contract only
 # (arm + GetChannelBusy). tests/busy_window_probe.sh runs its arms and asserts
 # the separations; a spoiled window must come back INVALID with its reason,
@@ -996,6 +1083,25 @@ target_link_libraries(Mt7612uUsbIdsSelftest PRIVATE devourer)
 
 add_test(NAME mt7612u_usb_ids COMMAND Mt7612uUsbIdsSelftest)
 
+# The MT76x0U id gate and the MediaTek chip-family router (MediatekProbe.h):
+# no Realtek id claimed, the MT7612U overlap is exactly the flagged id, and
+# family routing matches mt76x02.h. Header-only, runs with the option OFF.
+add_executable(Mt76x0uUsbIdsSelftest
+    tests/mt76x0u_usb_ids_selftest.cpp
+)
+target_link_libraries(Mt76x0uUsbIdsSelftest PRIVATE devourer)
+add_test(NAME mt76x0u_usb_ids COMMAND Mt76x0uUsbIdsSelftest)
+
+# MT76x0U RX descriptor -> devourer translations (Mt76x0uMapping.h).
+# Header-only, so it runs with the option OFF too, like mt7612u_mapping.
+add_executable(Mt76x0uMappingSelftest
+    tests/mt76x0u_mapping_selftest.cpp
+)
+target_link_libraries(Mt76x0uMappingSelftest PRIVATE devourer)
+target_include_directories(Mt76x0uMappingSelftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u/include)
+add_test(NAME mt76x0u_mapping COMMAND Mt76x0uMappingSelftest)
+
 # Headless guard for the MT7612U <-> devourer descriptor translations. Pure
 # lookups, so no hardware and no subtree compile — this cell runs whether or
 # not DEVOURER_MT7612U is on, which is the point: the header it covers is the
@@ -1067,6 +1173,61 @@ if(DEVOURER_MT7612U)
         ${CMAKE_CURRENT_SOURCE_DIR}/src/mt7612u/include)
     add_test(NAME mt7612u_rx_ring COMMAND Mt7612uRxRingSelftest)
     set_tests_properties(mt7612u_rx_ring PROPERTIES TIMEOUT 10)
+endif()
+
+# The MT76x0U RX ring's completion bookkeeping, through the same kind of test
+# hook: raw delivery outside the ring lock, empty/error/cancelled accounting,
+# and a stranded slot that must touch nothing.
+if(DEVOURER_MT76X0U)
+    add_executable(Mt76x0uRxRingSelftest tests/mt76x0u_rx_ring_selftest.cpp)
+    target_link_libraries(Mt76x0uRxRingSelftest PRIVATE devourer
+                          PkgConfig::libusb Threads::Threads)
+    target_include_directories(Mt76x0uRxRingSelftest PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u/include)
+    add_test(NAME mt76x0u_rx_ring COMMAND Mt76x0uRxRingSelftest)
+    set_tests_properties(mt76x0u_rx_ring PROPERTIES TIMEOUT 10)
+
+    # Firmware image parsing, upload-chunk framing and the MCU register-pair
+    # encoding, pinned to mt76x0/usb_mcu.c and mt76x02_usb_mcu.c. Given a
+    # directory with mt7610e.bin / mt7610u.bin it also checks the real images;
+    # CI has none, so that part reports itself skipped.
+    set(DEVOURER_MT76X0U_TEST_FW_DIR "" CACHE PATH
+        "Directory with mt7610e.bin / mt7610u.bin for mt76x0u_fw (optional)")
+    add_executable(Mt76x0uFwSelftest tests/mt76x0u_fw_selftest.cpp)
+    target_link_libraries(Mt76x0uFwSelftest PRIVATE devourer PkgConfig::libusb)
+    target_include_directories(Mt76x0uFwSelftest PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u/include)
+    add_test(NAME mt76x0u_fw
+             COMMAND Mt76x0uFwSelftest "${DEVOURER_MT76X0U_TEST_FW_DIR}")
+
+    # EFUSE decode (sign-and-magnitude offsets, band masks, wifit3's LNA-gain
+    # vectors), the RF patch overrides and generated-table spot values.
+    add_executable(Mt76x0uEepromSelftest tests/mt76x0u_eeprom_selftest.cpp)
+    target_link_libraries(Mt76x0uEepromSelftest PRIVATE devourer PkgConfig::libusb)
+    target_include_directories(Mt76x0uEepromSelftest PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u/include)
+    add_test(NAME mt76x0u_eeprom COMMAND Mt76x0uEepromSelftest)
+
+    # Channel math: every entry of a real hop list, HT40 groups and centers,
+    # refusals, radar flag, monitor filter value.
+    add_executable(Mt76x0uChanSelftest tests/mt76x0u_chan_selftest.cpp)
+    target_link_libraries(Mt76x0uChanSelftest PRIVATE devourer PkgConfig::libusb)
+    target_include_directories(Mt76x0uChanSelftest PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u/include)
+    add_test(NAME mt76x0u_chan COMMAND Mt76x0uChanSelftest)
+
+    # Transfer-log harness: the library driven against a chip model over a
+    # pipe (tests/mt76x0u_wire_model.py). Not a test itself; the model's
+    # cases below are.
+    add_executable(mt76x0u_wire_harness tests/mt76x0u_wire_harness.cpp)
+    target_link_libraries(mt76x0u_wire_harness PRIVATE devourer PkgConfig::libusb)
+    target_include_directories(mt76x0u_wire_harness PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/mt76x0u/include)
 endif()
 
 # --- src/sta/: the device-free 802.11 station core -------------------------
@@ -1348,6 +1509,14 @@ target_include_directories(BusyWindowSelftest PRIVATE
 target_compile_features(BusyWindowSelftest PRIVATE cxx_std_20)
 
 add_test(NAME busy_window_state COMMAND BusyWindowSelftest)
+
+# The IGI write a changed wide-TX floor implies (src/jaguar3/IgiFloor.h).
+add_executable(IgiFloorSelftest tests/igi_floor_selftest.cpp)
+target_include_directories(IgiFloorSelftest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_features(IgiFloorSelftest PRIVATE cxx_std_20)
+
+add_test(NAME igi_floor COMMAND IgiFloorSelftest)
 
 # Headless round-trip guard for the 802.11ax HE TX radiotap path
 # (src/RadiotapBuilder.cpp build_he + the shared Radiotap.c field-23 size entry
@@ -1667,6 +1836,35 @@ add_executable(CellSelftest
 target_link_libraries(CellSelftest PRIVATE devourer)
 add_test(NAME cell_core COMMAND CellSelftest)
 
+# Headless guard for the M4 cell core (src/cell/TsfDiscipline.h,
+# SyncHealth.h): the discipline loop against a simulated radio + PHC (true
+# on-air TBTT phase), its bracket filter / write-failure re-anchor / ledger
+# axis, and the lock / degrade / lose / recover rules.
+add_executable(CellM4Selftest
+    tests/cell_m4_selftest.cpp
+)
+target_link_libraries(CellM4Selftest PRIVATE devourer)
+add_test(NAME cell_m4 COMMAND CellM4Selftest)
+
+# Headless guard for the M5 cell core (src/cell/Coord.h, F1.h): the CU's
+# coordination planner on the rig layout and random scenarios, the F1
+# messages (round trips, tags, malformed input) and the DU's failure model.
+add_executable(CellM5Selftest
+    tests/cell_m5_selftest.cpp
+)
+target_link_libraries(CellM5Selftest PRIVATE devourer)
+add_test(NAME cell_m5 COMMAND CellM5Selftest)
+
+# Headless guard for the M6 cell core (src/cell/Handover.h): the L3
+# measurement filter, the A3 (CHO) trigger with hysteresis / time-to-trigger /
+# dwell (a noisy cell-edge crossing: raw RSSI ping-pongs, filtered A3 moves
+# once), DAPS sequence dedup, and the F1 v2 measurement fields.
+add_executable(CellM6Selftest
+    tests/cell_m6_selftest.cpp
+)
+target_link_libraries(CellM6Selftest PRIVATE devourer)
+add_test(NAME cell_m6 COMMAND CellM6Selftest)
+
 # Headless guard for the M1 cell node's pure logic (examples/cell/cell.h).
 add_executable(CellNodeSelftest
     tests/cell_node_selftest.cpp
@@ -1686,11 +1884,27 @@ if(NOT WIN32)
     target_include_directories(cell PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/examples/common
         ${CMAKE_CURRENT_SOURCE_DIR}/examples/cell)
-    # CELL_PSK tags the scheduling frames with HMAC-SHA1 (cell.h CellMac takes
-    # the primitive injected); without OpenSSL the cell runs unauthenticated.
+    # CELL_PSK authenticates the cell with HMAC-SHA1 — the scheduling-frame
+    # tags (cell.h CellMac) and the M3 RACH (src/cell/Rach.h) both take the
+    # primitive injected. Without OpenSSL the cell runs unauthenticated and
+    # cannot RACH.
     if(OpenSSL_FOUND)
         target_link_libraries(cell PRIVATE OpenSSL::Crypto)
         target_compile_definitions(cell PRIVATE DEVOURER_CELL_OPENSSL=1)
+    endif()
+endif()
+
+# ran-controller — the M5 (#259) CU (tools/ran-controller/main.cpp): F1
+# reports in, src/cell/Coord.h plans, schedules out. Header-only on the
+# library side: it never opens a radio, so it builds without libusb on a
+# controller host. POSIX sockets, so not on Windows.
+if(NOT WIN32)
+    add_executable(ran-controller tools/ran-controller/main.cpp)
+    target_include_directories(ran-controller PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_compile_features(ran-controller PRIVATE cxx_std_20)
+    if(OpenSSL_FOUND)
+        target_link_libraries(ran-controller PRIVATE OpenSSL::Crypto)
+        target_compile_definitions(ran-controller PRIVATE DEVOURER_CELL_OPENSSL=1)
     endif()
 endif()
 
@@ -1702,6 +1916,15 @@ add_executable(CellM2Selftest
 )
 target_link_libraries(CellM2Selftest PRIVATE devourer)
 add_test(NAME cell_m2 COMMAND CellM2Selftest)
+
+# Headless guard for the M3 cell core (src/cell/Rach.h, UeRegistry.h): the
+# pool, the msgA/msgB formats and their auth/freshness rejects, duplicates,
+# exhaustion, the client's backoff rules, and a multi-UE contention run.
+add_executable(CellM3Selftest
+    tests/cell_m3_selftest.cpp
+)
+target_link_libraries(CellM3Selftest PRIVATE devourer)
+add_test(NAME cell_m3 COMMAND CellM3Selftest)
 
 # Headless guard for the TsfSync one-way time-distribution fit (src/TsfSync.h):
 # skew/offset recovery from beacon {egress, arrival} TSF pairs, clock
@@ -1771,6 +1994,21 @@ add_executable(TxQueueSelftest tests/txqueue_selftest.cpp)
 target_link_libraries(TxQueueSelftest PRIVATE devourer)
 target_include_directories(TxQueueSelftest PRIVATE src)
 add_test(NAME txqueue_map COMMAND TxQueueSelftest)
+
+# Headless guard for the monitor RX filter knobs (src/RxFilter.h): the RCR
+# and RXFLTMAP1 values drop_ctrl / own_addr_only produce, and that the
+# defaults leave both as the monitor setups always wrote them.
+add_executable(RxFilterSelftest tests/rx_filter_selftest.cpp)
+target_link_libraries(RxFilterSelftest PRIVATE devourer)
+target_include_directories(RxFilterSelftest PRIVATE src)
+add_test(NAME rx_filter COMMAND RxFilterSelftest)
+
+# Headless guard for the AC-queue register arithmetic (src/AcTxQueue.h) behind
+# DeviceConfig::Tx::be_fast_retry / ac_lifetime_us.
+add_executable(AcTxQueueSelftest tests/ac_tx_queue_selftest.cpp)
+target_link_libraries(AcTxQueueSelftest PRIVATE devourer PkgConfig::libusb)
+target_include_directories(AcTxQueueSelftest PRIVATE src)
+add_test(NAME ac_tx_queue COMMAND AcTxQueueSelftest)
 
 # Headless guard for the beamforming-report decoder (src/BfReportDecode.h) — the
 # LSB-first Givens-angle unpacking + per-tone variance behind sense. It
@@ -1899,6 +2137,15 @@ if(Python3_Interpreter_FOUND)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/cell_2ue_analyze.py --selftest
     )
 
+    # Headless guard for the M5 coordination KPIs (tests/ran_coord_analyze.py):
+    # a synthetic planned run passes; the uncoordinated one (a DL on the other
+    # cell's beacon) fails on delivery and on witness cross-cell overlaps.
+    add_test(
+        NAME ran_coord_analyze
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/ran_coord_analyze.py --selftest
+    )
+
     # Headless guard for the 2.4 GHz-VHT waterfall's decode + crossing math
     # (tests/nitroqam_waterfall.py). The DESC_RATE decode is what proves which
     # modulation a frame actually arrived as, and a bench link that tops out
@@ -1931,6 +2178,34 @@ if(Python3_Interpreter_FOUND)
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/extract_mt7612u_tables.py --check
     )
     set_tests_properties(mt7612u_initvals_generated PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_test(
+        NAME mt76x0u_usb_ids_vs_mt76
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/mt76x0u_usb_ids_vs_mt76.py
+    )
+    set_tests_properties(mt76x0u_usb_ids_vs_mt76 PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_test(
+        NAME mt76x0u_initvals_generated
+        COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/extract_mt76x0u_tables.py --check
+    )
+    set_tests_properties(mt76x0u_initvals_generated PROPERTIES SKIP_RETURN_CODE 77)
+
+    # The library's USB transfer sequence against a scripted MT7610U: cold
+    # boot (upload, Q_SELECT first, chunk placement, per-band calibration),
+    # warm (running firmware kept) and forced (reset + re-upload). Uses a
+    # synthetic firmware image, so it needs nothing from linux-firmware.
+    if(DEVOURER_MT76X0U)
+        add_test(
+            NAME mt76x0u_wire
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/mt76x0u_wire_model.py
+                    $<TARGET_FILE:mt76x0u_wire_harness>
+        )
+        set_tests_properties(mt76x0u_wire PROPERTIES TIMEOUT 120)
+    endif()
 endif()
 
 foreach(thread_variant Native Fallback)
@@ -1970,3 +2245,9 @@ foreach(_dvr_t IN LISTS _dvr_targets)
         add_dependencies(selftests ${_dvr_t})
     endif()
 endforeach()
+# Not a selftest itself but the device side of one: the mt76x0u_wire test runs
+# tests/mt76x0u_wire_model.py against this binary, so the aggregate must build
+# it or that registered test fails on a selftests-only build (the mingw job).
+if(TARGET mt76x0u_wire_harness)
+    add_dependencies(selftests mt76x0u_wire_harness)
+endif()

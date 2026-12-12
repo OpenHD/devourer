@@ -27,6 +27,7 @@
 #define DEVOURER_ADAPTER_CAPS_H
 
 #include <cstdint>
+#include <string_view>
 
 #include "TxCaps.h"
 #include "TxPower.h"
@@ -44,7 +45,11 @@ enum class ChipGeneration : uint8_t {
    * non-Realtek generation. Register width, the vendor-request opcodes and the
    * in-band MCU plane all differ; nothing that switches on this value may
    * assume a Realtek register map. */
-  Mt7612u
+  Mt7612u,
+  /* MediaTek mt76x0 MAC (MT7610U / MT7630U / MT7650U, 1T1R 11ac USB). Same
+   * vendor-request and in-band MCU plane as Mt7612u, different PHY, RF and
+   * firmware; a separate backend (src/mt76x0u). */
+  Mt76x0u
 };
 
 inline const char *generation_name(ChipGeneration g) {
@@ -61,6 +66,8 @@ inline const char *generation_name(ChipGeneration g) {
     return "kestrel";
   case ChipGeneration::Mt7612u:
     return "mt7612u";
+  case ChipGeneration::Mt76x0u:
+    return "mt76x0u";
   default:
     return "unknown";
   }
@@ -96,9 +103,13 @@ inline uint8_t bw_mask_for_generation(ChipGeneration g) {
    * because that trailing arm is the permissive one: without this case a
    * MediaTek adapter would inherit kBw5|kBw10 and advertise two bandwidths the
    * part cannot represent. 160 MHz is likewise absent (docs/mt7612u.md). */
+  /* MT76x0U: 20/40 only. The silicon does 80 MHz too (mt76x0/phy.c handles
+   * NL80211_CHAN_WIDTH_80), but the backend ports 20/40 and refuses 80; like
+   * the RTL8733B arm, the mask is what devourer serves, not the datasheet. */
   return g == ChipGeneration::Rtl8733b ? (kBw10 | kBw20 | kBw40)
          : g == ChipGeneration::Jaguar1  ? ac
          : g == ChipGeneration::Mt7612u  ? ac
+         : g == ChipGeneration::Mt76x0u  ? (kBw20 | kBw40)
          : g == ChipGeneration::Unknown ? 0
                                         : (ac | kBw5 | kBw10);
 }
@@ -349,6 +360,25 @@ struct AdapterCaps {
    * False everywhere else: the bit is ignored and a flagged frame can still
    * be folded into an aggregate at its neighbour's rate. */
   bool tx_no_agg_ok = false;
+  /* DeviceConfig::Rx::drop_ctrl and own_addr_only are applied by this
+   * backend's monitor RX setup. TRUE on Jaguar1, Jaguar2, Jaguar3 and the
+   * RTL8733B (on air: 8812AU, 8812BU, 8812CU, 8812EU, 8733BU, one unit
+   * each). False elsewhere: the knobs are ignored and the host sees every
+   * frame. */
+  bool rx_mac_filters_ok = false;
+  /* DeviceConfig::Tx::ac_lifetime_us reaches DATA (with data_on_be where
+   * DATA does not already ride BE): the MAC ages it out at the lifetime.
+   * TRUE with three bulk-OUT endpoints on the RTL8812A (Jaguar1), RTL8822B
+   * (Jaguar2), RTL8822C and RTL8822E (Jaguar3), and on the RTL8733B (on air:
+   * one 8812AU, 8812BU, 8812CU, 8812EU, 8733BU). False elsewhere, including
+   * the 8814A, 8821A, 8821C and two- or four-endpoint parts: DATA keeps
+   * MGMT, which is never aged. */
+  bool tx_ac_lifetime_ok = false;
+  /* DeviceConfig::Tx::be_fast_retry is applied. TRUE where
+   * tx_ac_lifetime_ok is, except the RTL8812A, which ignores it (it cut
+   * saturated throughput there) and logs that it does; also TRUE on Jaguar3
+   * below three endpoints, where it is written but DATA stays on MGMT. */
+  bool tx_be_fast_retry_ok = false;
 
   /* --- feature flags --- */
   /* Per-packet TX power: a per-frame power trim driven by radiotap
@@ -508,6 +538,35 @@ struct AdapterCaps {
    * host-injected SendTrigger is what puts a Trigger on the air. */
   bool sounding_ok = false;
 };
+
+/* The M4 (#258) sync tier of a DU built on this adapter, from the timing caps
+ * above (derived, so it cannot drift from them). M5's coordinator reads it.
+ *   Tight  — PCIe/MMIO, a writable TSF the hardware beacon's TBTT follows: the
+ *            PTP discipline (src/cell/TsfDiscipline.h) holds the beacon grid to
+ *            ~us (RTL8852CE: on-air TBTT p95 ~4 us across three cells). Eligible
+ *            for same-channel coordinated slots.
+ *   Coarse — a hardware beacon with a writable TSF over a slower bus or a
+ *            TBTT that does not follow the write (USB; Jaguar2/3, steered per
+ *            TU): ~0.5-1.5 ms disturbance. Needs ms guards or its own channel.
+ *   None   — no hardware beacon or no TSF write: cannot hold a shared grid.
+ * The tier is what the TSF-write actuator achieves. A part steered another way
+ * (PinBeaconTbtt, measured to ~0.67 us on the 8821CE) is not promoted by it. */
+enum class SyncTier : uint8_t { None = 0, Coarse = 1, Tight = 2 };
+
+inline const char *sync_tier_name(SyncTier t) {
+  switch (t) {
+  case SyncTier::Tight: return "tight";
+  case SyncTier::Coarse: return "coarse";
+  default: return "none";
+  }
+}
+
+inline SyncTier sync_tier(const AdapterCaps &c) {
+  if (!c.hw_beacon_txtsf || !c.tsf_write_ok)
+    return SyncTier::None;
+  const bool pcie = c.transport && std::string_view(c.transport) == "pcie";
+  return pcie && c.tbtt_follows_tsf ? SyncTier::Tight : SyncTier::Coarse;
+}
 
 inline void set_standard_freq_ranges(AdapterCaps &c) {
   c.tune_2g4 = BandRange{true, 2412, 2484};

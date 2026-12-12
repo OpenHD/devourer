@@ -90,6 +90,72 @@ clock. On the rig it is driven by testrig `scripts/m1_cell_2ue.sh`.
   schedule (Kestrel's TBTT behaviour after a TSF step), which is at most one
   step-size off.
 
+## Per-UE state (`UeRegistry`)
+
+Each UE id the cell schedules has a `UeContext` in the registry
+(`src/cell/UeRegistry.h`). It holds the UE's timing-advance loop
+(`src/cell/TimingAdvance.h`, moved from the example) and its latest
+uplink-quality window: RSSI, SNR and EVM of its own frames, attributed per
+transmitter (`UeRxAttribution`, M0), not the device-wide `GetRxQuality`.
+- A context comes with a bind or an admission, and is dropped with a
+  release. An id reused by another UE starts fresh; before, the DU's TA map
+  kept a departed UE's TA for the next holder.
+- The DU closes the uplink window on its TA cadence (`CELL_TA_EVERY_S`) and
+  logs it per UE (`cell.ue_rx`). Link adaptation still steers on the SNR the
+  UE reports for the downlink; the uplink window is the per-UE measurement
+  the DU has of each UE, for whoever needs it (#566: EVM over F1).
+
+**Rig** (one run each, on this code):
+- `m1_cell_2ue` passes: both UEs in slot both ways, no overlaps. The DU
+  logged 60 uplink windows per UE (2 s each). Full windows held 20 frames,
+  the median for both UEs; the edge windows were partial (UE1 9 at the end,
+  UE2 4 at the start), from a UE starting or stopping mid-window. Last full
+  windows: RSSI −51 / −53 dBm, SNR 38 / 39 dB, EVM −33 / −31 dB.
+- `m3_cell_rach --leave-at` passes: the joiner's context was created at its
+  join and dropped with its release, 51 superframes after its last uplink.
+- `m6_handover` passes (arrivals, and an aborted arrival's reset).
+- **A reused id:** its frames carry the same transmitter address
+  (02:ce:11:cell:ue) as the previous holder's, so the first window after a
+  context begins may mix both; it is skipped (`rx_fresh`), at the cost of a
+  new UE's first window. Not run on the rig: a UE leaving and another taking
+  its id within one window.
+
+## QoS classes (`CellScheduler`)
+
+M1's grid is fixed (one DL and one UL opportunity per UE per superframe),
+so a class can't buy a UE airtime. It decides how the UE is served: its 5QI
+sets the HARQ budget, a DL discard timer (also applied to a retransmission
+past it), link adaptation, and admission priority. `src/cell/CellScheduler.h`
+holds the mechanism and the class table. The DU takes `CELL_QOS="ue:5qi,..."`
+and logs each UE's policy (`cell.qos`) and its discards (`cell.dl.discard`).
+A UE not listed is served as before.
+
+**Rig** (testrig `scripts/m1_qos.sh`): UE1's DL at a fixed 54 Mb/s, link
+adaptation off and −15 dB of per-packet attenuation, so about half the
+first transmissions are lost; the CU sends one PDU per 100 ms. Two rounds,
+interleaved. Each class's policy was logged as derived, and no PDU arrived on
+a later attempt than its class allows.
+
+| class (2 runs) | PDUs lost | delivered on attempt 1 / 2 / 3 / 4 |
+|---|---|---|
+| none (the cell's HARQ: 4 attempts, 3-superframe round trip) | 8.1 % | 53 / 31 / 11 / 4 % |
+| 5QI 9 (PDB 300 ms: no retry fits a 3-superframe round trip, 1 attempt) | 52 % | 100 % |
+| 5QI 9 with a 1-superframe round trip (`CELL_HARQ_TIMEOUT_SF=1`, 2 attempts) | 33 % | 67 / 33 % |
+| 5QI 1 (1 attempt, `pdb_unmet`) | 54 % | 100 % |
+
+- **The HARQ round trip decides what a budget buys.** On this rig every
+  retransmission comes from the timeout: the HARQ stats showed 0 NACKs,
+  because the UE's feedback reaches the DU a superframe or two late. So a
+  retry lands one round trip (3 superframes, ~307 ms) after the attempt
+  before it. A first version counted retries a superframe apart: 5QI 9 got 2
+  attempts, and its second came after its 300 ms budget (sent late, then
+  discarded once retransmissions were checked against the timer). The
+  policy now counts the configured round trip.
+- **The cost is delivery:** a tighter budget bounds the delay (each retry is
+  a round trip) and pays in delivery on this deliberately lossy link. The
+  attenuation sits on a steep edge (−14 dB lost nothing at four attempts,
+  −17 dB lost everything), so losses vary between runs.
+
 ## Running it
 
 ```sh

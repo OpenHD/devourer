@@ -128,6 +128,26 @@ struct DeviceConfig {
      * RX filter). Jaguar1, Jaguar2, Jaguar3, the RTL8733B and the MT7612U;
      * not ported on Kestrel, where it is silently inert. */
     bool keep_corrupted = false;
+    /* env: DEVOURER_RX_DROP_CTRL — RXFLTMAP1 = 0: control frames (ACK, RTS,
+     * CTS, BlockAck, ...) stop at the MAC. The MAC still acts on the ACKs for
+     * its own frames; host readers of control frames get none. A beamformee
+     * arm re-opens subtypes 4-5. The first few frames of a session can
+     * predate the write (1-3 control frames seen on Jaguar3 and the
+     * RTL8733B, admitted during bring-up). On Jaguar1 the knob clears RCR
+     * ACF instead, and BlockAcks still arrive (that MAC passes them with
+     * data frames). Backends with AdapterCaps::rx_mac_filters_ok (Jaguar1,
+     * Jaguar2, Jaguar3, the RTL8733B); ignored elsewhere. */
+    bool drop_ctrl = false;
+    /* env: DEVOURER_RX_OWN_ADDR_ONLY — RCR AAP off, APM|AM|AB on: only unicast
+     * to the address in MACID (0x0610), plus group frames. The Jaguar1 and
+     * RTL8733B bring-ups program the EFUSE address there; Jaguar2/3 do not,
+     * so arm an identity first (SetAckResponder, a station or beacon arm);
+     * StartRxLoop warns when MACID is still all-zero. MACID is one address:
+     * a beamformee arm plus an ACK responder on a different address is
+     * refused at bring-up (a later runtime arm is the caller's to keep
+     * consistent). Backends with AdapterCaps::rx_mac_filters_ok;
+     * ignored elsewhere. */
+    bool own_addr_only = false;
     /* env: DEVOURER_TX_WITH_RX — Jaguar3 only: keep the RX filters open and
      * enable the RX path during a TX (InitWrite) bring-up so StartRxLoop can
      * run on the same handle. Must be decided before InitWrite (retrofitting
@@ -294,6 +314,52 @@ struct DeviceConfig {
      * retries re-air at the descriptor rate. See the RetryFallback enum for
      * why there is no floor form. */
     RetryFallback retry_fallback = RetryFallback::Default;
+    /* env: DEVOURER_TX_DATA_BE=1 — DATA frames (802.11 type 2) ride the BE
+     * queue (descriptor QSEL 0) and its LOW bulk-OUT endpoint instead of
+     * MGMT (0x12, HIGH), so ac_lifetime_us can reach them; management and
+     * control frames keep MGMT, and a USB-aggregated URB never mixes the
+     * two. A SetAmpduMode TID or DEVOURER_TX_QSEL still wins, and the
+     * endpoint follows the final QSEL. Applied with three bulk-OUT
+     * endpoints by Jaguar1 on the RTL8812A and Jaguar2 on the RTL8822B,
+     * and by the RTL8733B backend (through its existing QSEL endpoint map);
+     * Jaguar3 already puts DATA on BE whenever it has three endpoints
+     * (jaguar3/TxQueueMap.h). Unmeasured parts sharing that code (8814A,
+     * 8821A, 8821C, two-endpoint adapters) log that it is not applied;
+     * other backends ignore it. AdapterCaps::tx_ac_lifetime_ok says whether
+     * the lifetime reaches DATA on this adapter. Default off: descriptors and endpoints
+     * unchanged. On the RTL8733B, DATA on BE keeps the BE queue's 3 ms TXOP
+     * unless be_fast_retry is also set (a BE frame every ~3.3 ms was
+     * measured there, rtl8733b/Rtl8733bDevice.cpp); the 8733B figures are
+     * for all three knobs on. */
+    bool data_on_be = false;
+    /* env: DEVOURER_TX_BE_FAST_RETRY=1 — at bring-up, clear the BE queue's
+     * EDCA TXOP limit and pull its CWmax down to its CWmin
+     * (REG_EDCA_BE_PARAM 0x0508; AIFS and CWmin kept), so retries on BE
+     * re-air back to back the way MGMT's do instead of doubling the window
+     * up to 1023 slots. Not the hardware "Fast EDCA" thresholds. Applied on
+     * the RTL8822B, RTL8822C, RTL8822E and RTL8733B
+     * (AdapterCaps::tx_be_fast_retry_ok). Not on the RTL8812A, where clearing
+     * its 3 ms BE TXOP cut saturated throughput by up to two thirds and the
+     * lifetime alone holds the bound; it logs that it is ignored there. The
+     * counterpart: BE gives up exponential backoff, as MGMT already has, so
+     * it contends harder than stock BE against other stations' traffic. */
+    bool be_fast_retry = false;
+    /* env: DEVOURER_TX_AC_LIFETIME_US — the MAC drops a frame from an AC
+     * queue (VO/VI/BE/BK) once it has been queued this long, mid retry chain
+     * included (REG_LIFETIME_EN 0x0426 bits 0..3, other bits kept;
+     * REG_PKT_LIFE_TIME 0x04C0; 256 us units, rounded up, max ~16.8 s).
+     * 0 = off: no register touched. MGMT is never aged, so it needs
+     * data_on_be. Applied on the RTL8812A, RTL8822B, RTL8822C, RTL8822E and
+     * RTL8733B (AdapterCaps::tx_ac_lifetime_ok; a Jaguar3 part puts DATA on
+     * BE by itself, see data_on_be).
+     * Measured on one RTL8812AU,
+     * 500 fps of 1400 B at MCS4, retry 16, a peer that hears but never ACKs:
+     * a delivered age max of 68.8-71 ms at 68000 and 21.0 ms at 20000, against
+     * 3-9.5 s stock (the frames wait out every retry). The counterpart: a
+     * frame a slow-to-ACK peer would still have taken is dropped as well,
+     * and the drop is reported nowhere; count delivery at the receiver.
+     * Harness: tests/ac_lifetime_onair.sh. */
+    unsigned ac_lifetime_us = 0;
     /* env: DEVOURER_TX_USB_AGG — USB TX aggregation: max frames packed into
      * one bulk-OUT URB by send_packets (0 = off, the default: send_packets
      * degrades to a per-frame loop and every TX path is byte-identical to
@@ -458,12 +524,22 @@ struct DeviceConfig {
      * never stalls at its normal 0x20; a second 8812EU hangs at 0x20, clean
      * at 0x2c and 0x35. The default is the lowest value measured to clear
      * every unit so far, not a margin over a characterized edge — a further
-     * unit may need more. Cost: idle-channel RX sensitivity at 40/80 MHz on
-     * a wide-transmitting device, estimated from the ~1 dB IGI step and NOT
-     * measured: 0x35 is 21 steps over the DFS floor 0x20 and 19-23 over the
-     * 0x1e..0x22 non-DFS window. Lower it to a unit's own measured edge to
-     * buy that back. 80 MHz carries the same floor, only partially
-     * validated. docs/experiments/8822c-ht40-tx-stall.md. */
+     * unit may need more. The edge also moves with the CHANNEL: a fifth unit
+     * (8812EU, MCS2/40, IGI pinned) kept full rate down to 0x20 everywhere
+     * but collapsed at 0x1f on 144(-) and only at 0x1c on 157(+) and 100(+).
+     *
+     * Cost, measured on that one 8812EU at 40 MHz: it goes deaf to a
+     * 20 MHz frame once the floor is ~19-23 IGI above the frame's RSSI
+     * (chip units; cliffs at 0x52/0x46/0x44 for RSSI 62/47/44). Below RSSI
+     * 44 the line is extrapolated, not measured: 0x35 deafens below ~28-30
+     * and 0x22-0x24 below ~9-11, while the unit decoded frames down to
+     * RSSI 16 at its normal IGI — so 0x35 costs at least ~12 dB to weak
+     * frames, a floor just above the edge 0-4 dB. No single value fits every
+     * unit and channel at low cost: start low and raise it at run time
+     * (IRtlRadio::SetWideTxIgiFloor) or set a unit's own measured edge.
+     * 80 MHz carries the same floor, only partially validated.
+     * docs/experiments/8822c-ht40-tx-stall.md; tests/igi_floor_probe.cpp
+     * reproduces both measurements. */
     uint8_t wide_tx_igi_floor = 0x35;
     /* env: DEVOURER_TXPKT_STEP_QDB — Jaguar3 per-packet power-bank step size
      * in quarter-dB: the dB weight of one 0x1e70 offset-index step
@@ -655,6 +731,33 @@ struct DeviceConfig {
      * consumer that opens the device itself; MT7612U_DEV drives the bring-up
      * tool, not devourer. */
   } mt7612u;
+
+  /* ---- MediaTek MT76x0U (DEVOURER_MT76X0U builds) ---------------------- */
+  struct Mt76x0u {
+    /* env: DEVOURER_MT76X0U_FW_DIR — directory holding mt7610e.bin and/or
+     * mt7610u.bin. Unset = search /lib/firmware/mediatek then ./firmware.
+     * The kernel (mt76x0/usb_mcu.c) tries mt7610e.bin first and falls back to
+     * mt7610u.bin; the backend keeps that order. A path for the same reasons
+     * as mt7612u.firmware_dir: linux-firmware licence, zstd on most
+     * distributions. */
+    std::optional<std::string> firmware_dir;
+    /* env: DEVOURER_MT76X0U_CAL_TICK — 0 disables the backend's 1 Hz
+     * calibration tick (the port of mt76x0_phy_calibration_work: RX gain
+     * update and temperature-triggered recalibration). Measurement control
+     * only, as mt7612u.phy_tick is. Default on. */
+    bool cal_tick = true;
+    /* env: DEVOURER_MT76X0U_MONITOR_CONTROL — 0 drops control frames (ACK,
+     * CTS, block-ack, PS-Poll) at the MAC. Default keeps them, which is what
+     * a mac80211 monitor interface created without flags gets (control +
+     * otherbss) - the usual `iw ... add mon0 type monitor` setup. */
+    bool monitor_control = true;
+    /* env: DEVOURER_MT76X0U_TUNE_TWICE — 1 runs each channel set twice (what
+     * mac80211 drives on the wire, and wifit3's advice) instead of once (what
+     * mt76x0_set_channel does per call). Default once: 51 ms vs 105 ms, and
+     * the wedge a single pass was said to cause was not reproduced in 2,150
+     * single-pass tunes (docs/mt76x0u.md). */
+    bool tune_twice = false;
+  } mt76x0u;
 };
 
 } // namespace devourer

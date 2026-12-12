@@ -67,6 +67,13 @@ int main() {
   expect("gen name mt7612u",
          std::string_view(generation_name(ChipGeneration::Mt7612u)) ==
              "mt7612u");
+  expect("gen name mt76x0u",
+         std::string_view(generation_name(ChipGeneration::Mt76x0u)) ==
+             "mt76x0u");
+  /* MT76x0U: 20/40 as ported; 80 is refused by the backend, and nothing
+   * narrower exists (same MT_RATE_BW encoding as MT7612U). */
+  expect("MT76x0U bw = 20/40",
+         bw_mask_for_generation(ChipGeneration::Mt76x0u) == (kBw20 | kBw40));
   expect("gen name unknown",
          std::string_view(generation_name(ChipGeneration::Unknown)) ==
              "unknown");
@@ -157,6 +164,27 @@ int main() {
     ActiveRxPaths s = acc.snapshot(20);
     expect("acc rssi-only add works",
            s.valid && !s.snr_sampled[0] && !s.evm_sampled[0]);
+  }
+
+  {
+    /* M4 sync tier: derived from the timing caps. */
+    AdapterCaps c;
+    expect("tier none by default", sync_tier(c) == SyncTier::None);
+    c.hw_beacon_txtsf = true;
+    expect("tier none without tsf write", sync_tier(c) == SyncTier::None);
+    c.tsf_write_ok = true;
+    c.transport = "usb";
+    c.tbtt_follows_tsf = true;
+    expect("tier coarse over usb", sync_tier(c) == SyncTier::Coarse);
+    c.transport = "pcie";
+    c.tbtt_follows_tsf = false;
+    expect("tier coarse: tbtt deaf to the write", sync_tier(c) == SyncTier::Coarse);
+    c.tbtt_follows_tsf = true;
+    expect("tier tight: pcie + tbtt follows tsf", sync_tier(c) == SyncTier::Tight);
+    c.hw_beacon_txtsf = false;
+    expect("tier none without hw beacon", sync_tier(c) == SyncTier::None);
+    expect("tier names", std::string_view(sync_tier_name(SyncTier::Tight)) == "tight" &&
+                             std::string_view(sync_tier_name(SyncTier::Coarse)) == "coarse");
   }
 
   if (g_fail) {

@@ -1,5 +1,7 @@
+#include "RxFilter.h"
 #include "RtlJaguar3Device.h"
 #include "TxQueueMap.h"
+#include "AcTxQueue.h"
 #include "PktBufWindow.h"
 #include "InitTimer.h"
 
@@ -117,6 +119,10 @@ void RtlJaguar3Device::Init(Action_ParsedRadioPacket packetProcessor,
    * the TX path (InitWrite, cold + warm); the RX-only
    * Init path has not been measured with it on a ground-station card. */
   _hal.rtw_hal_init(channel);  /* full vendor-source bring-up */
+  /* rtw_hal_init wrote this session's monitor filter maps. A TX-only
+   * InitWrite earlier on this object no longer applies: re-opening the maps
+   * in StartRxLoop would undo the beamformee arm's RXFLTMAP1 below. */
+  _rx_filters_closed = false;
   /* Tune the channel/bandwidth (5/10 MHz ChannelWidth re-clocks to narrowband),
    * then run IQK calibration (it reads RF18 for the tuned channel).
    *
@@ -175,6 +181,11 @@ void RtlJaguar3Device::Init(Action_ParsedRadioPacket packetProcessor,
      * RA has nothing to match. Give the beamformee a known identity here so
      * the sounder can address it; log it for the test harness. */
     static const uint8_t kBfeeMac[6] = {0x00, 0xe0, 0x4c, 0x88, 0x22, 0xce};
+    if (devourer::own_addr_identity_conflict(_cfg, kBfeeMac))
+      throw std::runtime_error(
+          "Jaguar3: rx.own_addr_only cannot serve a beamformee and an ACK "
+          "responder on different addresses (one MACID); give the responder "
+          "the beamformee address 00:e0:4c:88:22:ce");
     for (uint16_t i = 0; i < 6; ++i)
       _device.rtw_write8(0x0610 + i, kBfeeMac[i]);
     /* bf.mu upgrades the responder to an MU beamformee, whose report appends
@@ -199,6 +210,7 @@ void RtlJaguar3Device::Init(Action_ParsedRadioPacket packetProcessor,
       !SetAckResponder(*_cfg.rx.ack_responder)) /* DEVOURER_ACK_RESPONDER */
     throw std::runtime_error(
         "Jaguar3: configured ACK responder could not be armed");
+  apply_ac_tx_queue_knobs();
   apply_replay_wseq(); /* DEVOURER_REPLAY_WSEQ — end of both bring-ups,
                         * like Jaguar2's. */
   if (_cfg.debug.bb_dump) {
@@ -244,7 +256,7 @@ void RtlJaguar3Device::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
    * (0x6A0-0x6A4, so a TX-only session's unread frames can't fill the on-chip
    * RX FIFO) and never ran enable_rx_path (the 3-wire IGI toggle that puts the
    * RF into RX mode — without it the chip delivers zero frames). This caller
-   * wants RX, so restore the monitor_rx_cfg accept-all filters and enable the
+   * wants RX, so restore the monitor_rx_cfg filter maps and enable the
    * RX path. Serialized against the coex housekeeping tick, the only other
    * register writer right now. */
   if (_rx_filters_closed) {
@@ -256,9 +268,7 @@ void RtlJaguar3Device::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
     for (int attempt = 0; attempt < 5; ++attempt) {
       try {
         std::lock_guard<std::mutex> lk(_reg_mu);
-        _device.rtw_write<uint16_t>(0x06A0, 0xFFFF);
-        _device.rtw_write<uint16_t>(0x06A2, 0xFFFF);
-        _device.rtw_write<uint16_t>(0x06A4, 0xFFFF);
+        _hal.write_rx_filter_maps();
         _hal.enable_rx_path();
         _rx_filters_closed = false;
         _logger->info("Jaguar3: RX filters re-opened + RX path enabled for "
@@ -283,6 +293,17 @@ void RtlJaguar3Device::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
         _device, _logger, devourer::tonemask::Family::JGR3, _channel, 2,
         _cfg.rx.csi_mask ? _cfg.rx.csi_mask->c_str() : nullptr,
         _cfg.rx.nbi ? _cfg.rx.nbi->c_str() : nullptr);
+  }
+
+  /* rx.own_addr_only passes only unicast to MACID, which this bring-up never
+   * programs: say so if nothing has armed an identity by now. */
+  static constexpr uint8_t kNoMac[6] = {};
+  if (_cfg.rx.own_addr_only) {
+    std::lock_guard<std::mutex> lk(_reg_mu); /* against the coex tick */
+    if (devourer::ack::macid_is(_device, kNoMac))
+      _logger->warn("Jaguar3: rx.own_addr_only with MACID 00:00:00:00:00:00: no "
+                    "unicast passes until SetAckResponder or a station or beacon "
+                    "arm sets an identity");
   }
 
   _logger->info("Jaguar3: entering RX loop (kernel-style async URB queue)");
@@ -552,7 +573,14 @@ void RtlJaguar3Device::coex_runtime_loop() {
   auto next_tick = std::chrono::steady_clock::now();
   const auto period = std::chrono::seconds(2);
   while (!_coex_stop && !g_devourer_should_stop) {
-    if (!_rx_loop_active.load()) {
+    if (!_device.is_usb()) {
+      /* PCIe: there is no single-shot bulk read — RX (and so C2H) is the
+       * BD ring, which only StartRxLoop drains. A TX-only PCIe session keeps
+       * the coex heartbeat cadence here and sees no CCX tx.report (run
+       * DEVOURER_TX_WITH_RX=thread for those, as on J1/J2). Without this
+       * branch bulk_read_raw returns -1 at once and the loop spins. */
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    } else if (!_rx_loop_active.load()) {
       /* Drain bulk-IN (empties the FW C2H buffer). 200 ms timeout bounds
        * shutdown latency when the pipe is idle. */
       int n =
@@ -825,6 +853,27 @@ void RtlJaguar3Device::apply_dpdt_route_8822e() {
   }
 }
 
+/* Three bulk-OUT endpoints: DATA rides BE (TxQueueMap.h), where the
+ * lifetime reaches it. */
+bool RtlJaguar3Device::ac_queue_ok() const {
+  return jaguar3::per_queue_routing(_device.bulk_out_ep_count());
+}
+
+/* DEVOURER_TX_BE_FAST_RETRY / _AC_LIFETIME_US, from both bring-ups (Init
+ * and InitWrite): with three bulk-OUT endpoints DATA rides BE after either
+ * (TxQueueMap.h), so the lifetime must be programmed after either. After
+ * init_edca_cfg, before the debug replay (which keeps the last word) and
+ * before the coex thread starts, so no _reg_mu. Both Jaguar3 parts, the
+ * RTL8822C and RTL8822E, were measured with three bulk-OUT endpoints; below
+ * that DATA stays on MGMT, which is never aged. */
+void RtlJaguar3Device::apply_ac_tx_queue_knobs() {
+  if (_cfg.tx.ac_lifetime_us && !ac_queue_ok())
+    _logger->warn("Jaguar3: tx.ac_lifetime_us does not reach DATA with fewer "
+                  "than three bulk-OUT endpoints (DATA stays on MGMT)");
+  if (!devourer::apply_ac_tx_queue(_device, _cfg.tx))
+    throw std::runtime_error("Jaguar3: AC-queue options could not be set");
+}
+
 /* Golden-init replay — same file format as Jaguar2's ("%x %u %llx" = addr
  * width value per line, tests/decode_wseq.py output). */
 void RtlJaguar3Device::apply_replay_wseq() {
@@ -977,6 +1026,11 @@ void RtlJaguar3Device::InitWrite(SelectedChannel channel) {
                   [this] { _device.flush_writes(); });
   WriteBatchScope batch(_device);
   _hal.rtw_hal_init(channel);  /* full vendor-source bring-up */
+  /* That bring-up wrote the monitor filter maps, so a "closed" state left by
+   * an earlier TX-only InitWrite on this object no longer describes the chip.
+   * Left set, start_rx_loop would rewrite the maps after a beamformee arm and
+   * take its control subtypes back out under rx.drop_ctrl. */
+  _rx_filters_closed = false;
   timer.stage("hal_init");
   /* 8822C at 40/80 MHz: IQK at 20 MHz, then retune — see Init. */
   const bool iqk_at_20 = _variant == jaguar3::ChipVariant::C8822C &&
@@ -1182,6 +1236,10 @@ void RtlJaguar3Device::InitWrite(SelectedChannel channel) {
       _cfg.tx.ack_timeout_us > 255   ? 255
       : _cfg.tx.ack_timeout_us < 1 ? 1
                                      : _cfg.tx.ack_timeout_us));
+  /* Inside the pipelined write batch, so a failed write most likely surfaces
+   * at batch.end() rather than as the helper's throw; bring-up fails either
+   * way. */
+  apply_ac_tx_queue_knobs();
   apply_replay_wseq(); /* DEVOURER_REPLAY_WSEQ golden-init replay (debug) */
   if (_cfg.debug.bb_dump) {
     /* Full MAC+BB dump (0x000..0x4ffc — MAC plane, then BB incl. the RF
@@ -1740,7 +1798,9 @@ void RtlJaguar3Device::apply_igi_floor_locked(uint8_t channel,
                                               bool wide_tx_seen) {
   const bool wide = width == CHANNEL_WIDTH_40 || width == CHANNEL_WIDTH_80;
   _phydm.set_igi_floor(
-      (wide && wide_tx_seen) ? _cfg.tuning.wide_tx_igi_floor : 0, channel);
+      (wide && wide_tx_seen) ? _wide_tx_igi_floor.load(std::memory_order_relaxed)
+                             : 0,
+      channel);
 }
 
 /* Re-program TXAGC from the current knob state (see header). Both TXAGC
@@ -2043,6 +2103,9 @@ devourer::AdapterCaps RtlJaguar3Device::GetAdapterCaps() {
   c.station_mode_ok = _variant == jaguar3::ChipVariant::C8822C;
   /* TxMode::no_agg: AGG_EN=0 + BK=1 in build_tx_block. */
   c.tx_no_agg_ok = true;
+  c.rx_mac_filters_ok = true;
+  c.tx_ac_lifetime_ok = ac_queue_ok();
+  c.tx_be_fast_retry_ok = true;
   /* Per-packet TX power: the TXPWR_OFSET_TYPE bank selector + programmable
    * 0x1e70 offset banks (SetTxPacketPowerOffsetQdb / radiotap DBM_TX_POWER;
    * TxPktPwrBanks.h). Continuous in step_qdb units, ±63/-64 index travel, 2
@@ -2304,11 +2367,36 @@ bool RtlJaguar3Device::DumpMacRegisters() {
   return true;
 }
 
+bool RtlJaguar3Device::SetWideTxIgiFloor(uint8_t floor) {
+  if (floor > 0x7f)
+    return false;
+  /* _reg_mu only: a sender blocked in bulk-OUT holds no lock. */
+  std::lock_guard<std::mutex> lk(_reg_mu);
+  _wide_tx_igi_floor.store(floor, std::memory_order_relaxed);
+  apply_igi_floor_locked(_channel.Channel, _channel.ChannelWidth);
+  return true;
+}
+
 uint32_t RtlJaguar3Device::GetTxDmaStatus() {
   /* Serialized on _reg_mu against the coex runtime tick and every other
    * register-touching control call. A failed transfer still throws. */
   std::lock_guard<std::mutex> lk(_reg_mu);
   return _device.rtw_read<uint32_t>(REG_TXDMA_STATUS);
+}
+
+bool RtlJaguar3Device::GetTxQueuePages(uint16_t& free_pages,
+                                       uint16_t& total_pages) {
+  /* REG_FIFOPAGE_INFO_5 (PUB): free pages in bits 27:16, configured in 11:0
+   * (see DumpChipState). Before bring-up the read is the unpowered chip's
+   * 0xeaeaeaea pattern, which decodes as a full, all-free queue: refuse, as
+   * GetCcaGates does. */
+  std::lock_guard<std::mutex> lk(_reg_mu);
+  if (!_brought_up)
+    return false;
+  const uint32_t v = _device.rtw_read<uint32_t>(0x0240);
+  total_pages = v & 0x0fff;
+  free_pages = (v >> 16) & 0x0fff;
+  return true;
 }
 
 /* The TX/beacon register witness: the beacon gates, the TX-DMA and RX-DMA
@@ -2889,19 +2977,20 @@ size_t RtlJaguar3Device::build_tx_block(const uint8_t *packet, size_t length,
     pwr_type = txpkt_type_for_idx(txpkt_idx_for_qdb(radiotap_pkt_pwr_db * 4));
   /* Either die, the session's first >= 40 MHz frame: record it
    * (_wide_tx_seen) and apply the IGI floor (DeviceConfig::Tuning::
-   * wide_tx_igi_floor; 0 = off, no arm) for the CURRENT tune before the
-   * frame is queued — on a quiet channel the MAC would otherwise hold it
-   * forever. Whether the floor is on follows the tuned width, which is read
-   * under _reg_mu here and by every retune (apply_igi_floor_locked), so a
-   * retune racing this frame either runs first and is seen here, or runs
-   * after and sees the flag. The flag is published only after the floor is
-   * applied, so a concurrent sender cannot skip ahead of it. One _reg_mu take
-   * per session, whatever the tuned width — the hot path stays lock-free. */
+   * wide_tx_igi_floor / SetWideTxIgiFloor; with a floor of 0 the apply writes
+   * nothing, so a session that never sets one is unchanged) for the CURRENT
+   * tune before the frame is queued — on a quiet channel the MAC would
+   * otherwise hold it forever. Whether the floor is on follows the tuned
+   * width, which is read under _reg_mu here and by every retune
+   * (apply_igi_floor_locked), so a retune racing this frame either runs first
+   * and is seen here, or runs after and sees the flag. The flag is published
+   * only after the floor is applied, so a concurrent sender cannot skip ahead
+   * of it. One _reg_mu take per session, whatever the tuned width — the hot
+   * path stays lock-free. */
   const bool wide_frame =
       bwidth == CHANNEL_WIDTH_40 || bwidth == CHANNEL_WIDTH_80;
   const bool c_die = _variant == jaguar3::ChipVariant::C8822C;
-  if (wide_frame && _cfg.tuning.wide_tx_igi_floor != 0 &&
-      !_wide_tx_seen.load(std::memory_order_acquire)) {
+  if (wide_frame && !_wide_tx_seen.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> lk(_reg_mu);
     if (!_wide_tx_seen.load(std::memory_order_relaxed)) {
       apply_igi_floor_locked(_channel.Channel, _channel.ChannelWidth,

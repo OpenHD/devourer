@@ -1,6 +1,6 @@
 /* Headless guard for the MT7612U async RX ring's completion callback
  * (rx_done in src/mt7612u/async.cpp, reached through the test hook
- * mt_async_rx_done_for_test).
+ * mt76usb_ring_rx_done_for_test).
  *
  * rx_done parses a completed bulk-IN transfer under the ring's lock, so the
  * parser must never take that lock itself. A parser that counted rx_invalid
@@ -15,6 +15,11 @@
  *
  * No context, no device: rx_done needs only a transfer with its status,
  * buffer and length filled in. rx_active stays 0, so nothing is resubmitted.
+ * And it pins the stop guard for a callback delivered on a thread that is not
+ * the ring's event thread (any thread pumping the context's events runs
+ * rx_done): inside the callback the ring counts as "on the event thread", and
+ * a stop from there is refused with the ring left as it was.
+ *
  * What it does NOT cover: the resubmit path and the stop/strand ordering,
  * which need libusb to own a real transfer. */
 #include <atomic>
@@ -31,6 +36,9 @@ namespace {
 int fails;
 int cb_calls;
 size_t cb_len;
+/* Set when the callback is given the device as its user pointer (case 4). */
+int cb_in_guard = -1;
+int cb_stop_rc = 0;
 
 void expect(const char *what, bool ok) {
   if (!ok) {
@@ -39,9 +47,15 @@ void expect(const char *what, bool ok) {
   }
 }
 
-void on_frame(void *, const void *, size_t len, const struct mt7612u_rx_info *) {
+void on_frame(void *user, const void *, size_t len,
+              const struct mt7612u_rx_info *) {
   cb_calls++;
   cb_len = len;
+  if (user) {
+    auto *d = static_cast<struct mt7612u_dev *>(user);
+    cb_in_guard = mt76usb_ring_on_event_thread(d);
+    cb_stop_rc = mt76usb_ring_stop(d);
+  }
 }
 
 /* One RXWI + a 40-byte data frame, with `phy` in the rate word. The layout is
@@ -56,7 +70,9 @@ int fill(uint8_t *buf, size_t size, unsigned phy) {
   buf[MT_DMA_HDR_LEN + 10] = (uint8_t)(rate & 0xff);
   buf[MT_DMA_HDR_LEN + 11] = (uint8_t)(rate >> 8);
   buf[MT_DMA_HDR_LEN + MT_RXWI_LEN] = 0x08; /* data frame */
-  return MT_DMA_HDR_LEN + MT_RXWI_LEN + 40;
+  /* DMA length word: RXWI + frame; the FCE info follows it. */
+  buf[0] = (uint8_t)(MT_RXWI_LEN + 40);
+  return MT_DMA_HDR_LEN + MT_RXWI_LEN + 40 + 4;
 }
 
 /* Runs the completion on its own thread: a self-deadlock must FAIL the cell,
@@ -65,7 +81,7 @@ int fill(uint8_t *buf, size_t size, unsigned phy) {
 void complete(struct libusb_transfer *t, const char *what) {
   std::atomic<bool> done{false};
   std::thread th([&] {
-    mt_async_rx_done_for_test(t);
+    mt76usb_ring_rx_done_for_test(t);
     done = true;
   });
   const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -84,7 +100,6 @@ void complete(struct libusb_transfer *t, const char *what) {
 
 int main() {
   struct mt7612u_dev d{};
-  struct mt_async *a = new mt_async{};
   struct libusb_transfer *t = libusb_alloc_transfer(0);
   static uint8_t buf[256];
 
@@ -96,8 +111,9 @@ int main() {
   /* As in a live session: the device points at its ring. A counting helper
    * reaches the lock through d->a, so without this the cell cannot see the
    * deadlock it exists for. */
+  struct mt76usb_ring *a = mt76usb_ring_new_for_test(
+      &mt_rx_ops, reinterpret_cast<mt76usb_fn>(on_frame), nullptr);
   d.a = a;
-  a->cb = on_frame;
   a->rx_slot[0].d = &d;
   a->rx_slot[0].a = a;
   t->user_data = &a->rx_slot[0];
@@ -132,9 +148,26 @@ int main() {
   expect("stranded: no frame delivered", cb_calls == 1);
   expect("stranded: transfer given back", a->rx_inflight == 0);
 
+  /* 4. Stop from the callback, delivered on a thread that is not the event
+   * thread (the ring here has none): refused, ring kept. */
+  a->rx_slot[0].d = &d;
+  a->cb_user = &d;
+  expect("outside a callback: not on the event thread",
+         !mt76usb_ring_on_event_thread(&d));
+  t->actual_length = fill(buf, sizeof buf, 1);
+  a->rx_inflight = 1;
+  complete(t, "stop from the callback");
+  expect("in callback: counts as the event thread", cb_in_guard == 1);
+  expect("in callback: stop refused",
+         cb_stop_rc == MT76USB_RING_STOP_REFUSED);
+  expect("in callback: ring kept", d.a == a);
+  expect("after the callback: not on the event thread",
+         !mt76usb_ring_on_event_thread(&d));
+  expect("stop case: transfer given back", a->rx_inflight == 0);
+
   libusb_free_transfer(t);
   d.a = NULL;
-  delete a;
+  mt76usb_ring_free_for_test(a);
   if (fails) return 1;
   std::printf("mt7612u_rx_ring: ok\n");
   return 0;

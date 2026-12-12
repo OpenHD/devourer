@@ -84,8 +84,10 @@ public:
    * Serialized on _reg_mu against the coex runtime tick, so the dump is one
    * chip state. */
   void DumpChipState() override;
+  bool GetTxQueuePages(uint16_t& free_pages, uint16_t& total_pages) override;
   uint32_t GetTxDmaStatus() override;
   bool HasTxDmaStatus() const override { return true; }
+  bool SetWideTxIgiFloor(uint8_t floor) override;
   /* Serialized on _reg_mu against the coex runtime tick for the whole dump
    * (~1024 register reads, so it holds the tick off that long - a diagnostic
    * cost). */
@@ -373,6 +375,10 @@ private:
                            _wide_tx_seen.load(std::memory_order_relaxed));
   }
   std::atomic<bool> _wide_tx_seen{false};
+  /* The live floor: starts at _cfg.tuning.wide_tx_igi_floor, moved by
+   * SetWideTxIgiFloor under _reg_mu. Read only by apply_igi_floor_locked,
+   * under _reg_mu (or in pre-coex bring-up). */
+  std::atomic<uint8_t> _wide_tx_igi_floor{_cfg.tuning.wide_tx_igi_floor};
   SelectedChannel _channel{};
   /* Mirrors _channel.ChannelWidth as a devourer bw code (0/1/2 = 20/40/80 MHz)
    * so the RX completion handler can read the currently-tuned width without
@@ -498,6 +504,8 @@ private:
    * captured kernel register-write stream verbatim at the end of InitWrite —
    * the hardware-diff lever (same as Jaguar2's; found the 8822B RF18 bug). */
   void apply_replay_wseq();
+  bool ac_queue_ok() const;
+  void apply_ac_tx_queue_knobs();
   /* 8822E eFEM (rfe 21-24) GPIO pin-function routing — kernel-parity port of
    * _efem_pinmux_config/pinmux_set_func_8822e for RFE_CTRL_3/5/7/8/9/11.
    * Routes the DPDT antenna transfer switch to the RFE engine (hardware

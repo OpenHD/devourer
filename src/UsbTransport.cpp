@@ -1,7 +1,6 @@
 #include "UsbTransport.h"
 
 #include <algorithm>
-#include <bit>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>

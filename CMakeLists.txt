@@ -2009,6 +2009,10 @@ add_executable(AcTxQueueSelftest tests/ac_tx_queue_selftest.cpp)
 target_link_libraries(AcTxQueueSelftest PRIVATE devourer PkgConfig::libusb)
 target_include_directories(AcTxQueueSelftest PRIVATE src)
 add_test(NAME ac_tx_queue COMMAND AcTxQueueSelftest)
+add_executable(OpenHdTxOptionsSelftest tests/openhd_tx_options.cpp)
+target_include_directories(OpenHdTxOptionsSelftest PRIVATE src)
+target_compile_features(OpenHdTxOptionsSelftest PRIVATE cxx_std_20)
+add_test(NAME openhd_tx_options COMMAND OpenHdTxOptionsSelftest)
 
 # Headless guard for the beamforming-report decoder (src/BfReportDecode.h) — the
 # LSB-first Givens-angle unpacking + per-tone variance behind sense. It

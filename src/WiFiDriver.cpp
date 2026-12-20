@@ -1,4 +1,7 @@
 #include "WiFiDriver.h"
+#ifdef OPENHD_DEVOURER_QUEUE_TRIAL
+#include "OpenHdTxOptions.h"
+#endif
 
 #include <cstdint>
 #include <memory>
@@ -111,7 +114,21 @@ std::unique_ptr<IRadio>
 WiFiDriver::CreateRadio(libusb_device_handle *dev_handle,
                             libusb_context *ctx,
                             std::shared_ptr<devourer::UsbDeviceLock> usb_lock,
-                            const devourer::DeviceConfig &cfg) {
+                            const devourer::DeviceConfig &source) {
+#ifdef OPENHD_DEVOURER_QUEUE_TRIAL
+  auto cfg = source;
+  using devourer::openhd_tx::Backend;
+  [[maybe_unused]] auto configure_tx = [&](Backend chip) {
+    if (devourer::openhd_tx::configure(cfg.tx, chip,
+            [](const char* key) { return std::getenv(key); })) {
+      _logger->info("OpenHD TX requested: BE={} AIFS={} CW={} threshold={} response_rates={}",
+                    cfg.tx.data_on_be, cfg.tx.be_aifs_us, cfg.tx.be_cw,
+                    cfg.tx.be_fast_edca_th, cfg.tx.response_rates);
+    }
+  };
+#else
+  const auto& cfg = source;
+#endif
   uint16_t pid = 0;
   libusb_device *dev = libusb_get_device(dev_handle);
   if (dev != nullptr) {
@@ -269,6 +286,9 @@ WiFiDriver::CreateRadio(libusb_device_handle *dev_handle,
   if (mt7612u::is_usb_id(vid, pid)) {
 #if defined(DEVOURER_HAVE_MT7612U)
     _logger->info("Creating Mt7612uRadio ({:04x}:{:04x})", vid, pid);
+#ifdef OPENHD_DEVOURER_QUEUE_TRIAL
+    configure_tx(Backend::Mt7612U);
+#endif
     return std::make_unique<Mt7612uRadio>(dev_handle, ctx, std::move(usb_lock),
                                           _logger, cfg);
 #else
@@ -304,6 +324,9 @@ WiFiDriver::CreateRadio(libusb_device_handle *dev_handle,
 #if defined(DEVOURER_HAVE_8733B)
     _logger->info("Creating Rtl8733bDevice ({:04x}:{:04x}, chip-id 0x{:02x})",
                   vid, pid, chip_id);
+#ifdef OPENHD_DEVOURER_QUEUE_TRIAL
+    configure_tx(Backend::Rtl8733B);
+#endif
     return std::make_unique<Rtl8733bDevice>(
         RtlAdapter(dev_handle, _logger, ctx, usb_lock, cfg), _logger, cfg);
 #else
@@ -326,6 +349,9 @@ WiFiDriver::CreateRadio(libusb_device_handle *dev_handle,
 #if defined(DEVOURER_HAVE_JAGUAR2)
     _logger->info("Creating RtlJaguar2Device (PID 0x{:04x}, chip-id 0x{:02x})",
                   pid, chip_id);
+#ifdef OPENHD_DEVOURER_QUEUE_TRIAL
+    configure_tx(Backend::Jaguar2B);
+#endif
     return std::make_unique<RtlJaguar2Device>(
         RtlAdapter(dev_handle, _logger, ctx, usb_lock, cfg), _logger,
         jaguar2::ChipVariant::C8822B, cfg);
@@ -375,6 +401,9 @@ WiFiDriver::CreateRadio(libusb_device_handle *dev_handle,
                                    : jaguar3::ChipVariant::C8822C;
     _logger->info("Creating RtlJaguar3Device (PID 0x{:04x}, chip-id 0x{:02x})",
                   pid, chip_id);
+#ifdef OPENHD_DEVOURER_QUEUE_TRIAL
+    configure_tx(Backend::Jaguar3);
+#endif
     return std::make_unique<RtlJaguar3Device>(
         RtlAdapter(dev_handle, _logger, ctx, usb_lock, cfg), _logger, variant,
         cfg);

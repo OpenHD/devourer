@@ -3,8 +3,9 @@
  * path, and following the channel through every way to change it. The values
  * are made up; TxPwrPg8822cSelftest checks the arithmetic. The device stays 24
  * steps under the calibrated index. The bring-ups are the device's own Init and
- * InitWrite; the fake takes no firmware, so the BB tables are not loaded and the
- * test writes a table's per-rate diffs itself. */
+ * InitWrite; the fake acknowledges firmware DMA and boot so the real
+ * initialization path runs through MAC and baseband setup. */
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
@@ -35,9 +36,22 @@ struct FakeTransport final : ITransport {
     return static_cast<uint16_t>(read8(a) | read8(static_cast<uint16_t>(a + 1)) << 8);
   }
   uint32_t read32(uint16_t a) override {
+    // RTL8822C DACK status for both paths with zero simulated DC offset.
+    if (a == 0x2808 || a == 0x2834 || a == 0x4508 || a == 0x4534)
+      return 0x7fff80; // calibration complete
+    if (a == 0x2824 || a == 0x2850 || a == 0x4524 || a == 0x4550)
+      return 0x80u << 19; // midpoint I/Q correction
     return read16(a) | static_cast<uint32_t>(read16(static_cast<uint16_t>(a + 2))) << 16;
   }
   bool write8(uint16_t a, uint8_t v) override {
+    if (a == 0x208)
+      v &= 0xFE; /* link list built */
+    if (a == 0x120b)
+      v &= 0x77; /* firmware DMA complete, checksum good */
+    if (a == 0x03 && (v & 0x04) && reg[0x81] == 0x40) {
+      reg[0x80] = 0x78; /* firmware ready after CPU start */
+      reg[0x81] = 0xC0;
+    }
     reg[a] = a == 0x05 ? v & ~0x03 : v; /* power on and off: done at once */
     if (a == 0x33 && !(v & 0x80)) { /* EFUSE_CTRL: a read, done at once */
       const size_t at = reg[0x31] | (reg[0x32] & 3u) << 8;
@@ -207,8 +221,18 @@ struct Jaguar3TxPowerTest {
     Jaguar3TxPowerTest y;
     y.bring_up(36);
     y.bring_up_rx(36);
+    // RX initialization reloads the BB tables. Preserve their references
+    // across the retune, including the independent CCK defaults.
+    const auto rx_refs = [&] {
+      return std::array<int, 4>{y.t->ofdm_a(), y.t->ofdm_b(),
+                                y.t->cck_a(), y.t->cck_b()};
+    };
+    const auto before = rx_refs();
     y.dev.SetMonitorChannel(ch(140));
-    y.refs("no power applied yet", 54, 38);
+    if (y.dev._pwr_ref_channel != -1 || rx_refs() != before) {
+      ++g_fail;
+      std::printf("FAIL RX-only bring-up or retune applied TX power\n");
+    }
     y.diffs("no power applied yet", false);
     /* Its first power call then brings a table set before it. */
     devourer::TxRateDiffsQdb d{};

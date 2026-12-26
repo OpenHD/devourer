@@ -111,6 +111,11 @@ struct FakeTransport final : ITransport {
     return static_cast<uint16_t>(read8(a) | read8(static_cast<uint16_t>(a + 1)) << 8);
   }
   uint32_t read32(uint16_t a) override {
+    // RTL8822C DACK status for both paths with zero simulated DC offset.
+    if (a == 0x2808 || a == 0x2834 || a == 0x4508 || a == 0x4534)
+      return 0x7fff80; // calibration complete
+    if (a == 0x2824 || a == 0x2850 || a == 0x4524 || a == 0x4550)
+      return 0x80u << 19; // midpoint I/Q correction
     return read16(a) | static_cast<uint32_t>(read16(static_cast<uint16_t>(a + 2))) << 16;
   }
   bool write8(uint16_t a, uint8_t v) override {

@@ -27,6 +27,10 @@ narrowband dividers, RF18 encoding), strategy interfaces `Jaguar3Calibration`
   BD ring is the one RX path and only `StartRxLoop` drains it — so a
   TX-only PCIe session sees no `tx.report` (run `DEVOURER_TX_WITH_RX=thread`
   for those, as on J1/J2).
+- **PCIe TX queues**: DATA rides the BE ring there, as on USB with three
+  bulk-OUT endpoints (`queue_eps`, `TxQueueMap.h`), so `tx.ac_lifetime_us` and
+  `tx.be_fast_retry` reach it. `tests/pcie_8822ce_onair.sh` sends a probe
+  request, which is management: for the BE ring set `DEVOURER_TX_QOS_DATA=1`.
 - **PCIe (RTL8822CE)**: the 8822C's PCIe ring register map and BD geometry
   are the 8821C's, so `PcieDma88xx` carries it unchanged and the port is
   HAL gates keyed on `is_usb()` (rtw88 v6.12 `rtw8822c.c`/`pci.c` are the
@@ -41,8 +45,14 @@ narrowband dividers, RF18 encoding), strategy interfaces `Jaguar3Calibration`
   `pcie_link_cfg` = DBI `CLKDLY_CTRL(0x725)=0` before the first power-on
   (rtw88's probe-time link cfg; the 8822C has no MDIO PHY table) and
   `pcie_intf_cfg` = cut≥D `HCI_MIX_CFG[26]` once the chip version is read; EFUSE MAC at logical `0x120`
-  (`rtw8822ce_efuse`) vs `0x157` on USB. The data send path is unchanged:
-  QSEL 0x12 routes to the MGMT ring. Completion timeout stays enabled (rtw88
+  (`rtw8822ce_efuse`) vs `0x157` on USB. Management goes
+  to the MGMT ring (QSEL 0x12), data to BE's (above). `Stop()` pauses the RX DMA
+  before it clears CR (`pause_rx_dma`): without it, stops right after a heavy
+  C2H stream gave malformed TLPs (65 of 280 on one Steam Deck, 0 of 300 with
+  it; stopped while still streaming, 0 of 65, where one try without it hung the
+  chip; an out-of-tree streamer, no-IOMMU mode, not tried through vfio).
+  Ordinary monitor RX at about 5 Mbit/s gave none in 100 stops without it: the
+  RX DMA is rarely busy then. Completion timeout stays enabled (rtw88
   disables it on the 8821C only). Measured on one z890p unit (cut D, RFE 1)
   vs a USB RTL8812AU witness, 6M, 10,000 frames/cell
   (`tests/pcie_8822ce_onair.sh`): ch36 usb→pcie 99.1%, pcie→usb 99.8%; ch6
@@ -86,7 +96,18 @@ narrowband dividers, RF18 encoding), strategy interfaces `Jaguar3Calibration`
 - **Firmware channel switch** (H2C 0x1D via `fastretune_fw`, both dies): the
   fw-switch H2C must ride `HalJaguar3::send_h2c_raw`'s HMEBOX box counter —
   the coex runtime thread shares it (both callers hold `_reg_mu`); a second
-  counter would corrupt the mailbox rotation. On the 8822C the fw and sw
+  counter would corrupt the mailbox rotation. So does writing over a box the
+  firmware has not read, or a counter that is not back at 0 after a firmware
+  download: every later H2C is then lost. One RTL8812CU takes about 100 ms over
+  the bring-up's `0x60`, so a hop right after `InitWrite` filled all four boxes;
+  one RTL8822CE took it at once. A switch can also be late (up to 43 ms for the
+  first few of a session on that RTL8812CU, now and then up to 107 ms on the
+  RTL8822CE hopping every 10 ms): never retune over one before the firmware has
+  read its boxes and had time to land it, or it lands on top. After a failed
+  mailbox write that may have arrived (`_h2c_unsure`) no switch is sent until the
+  next bring-up; hops take the full path. `H2cReinitCheck` checks the rest of
+  this on an adapter. On the
+  8822C the fw and sw
   fast paths tie on-air (~2.3 ms — RF settle dominates); the fw win is ~3×
   lower per-hop host/USB cost, plus ~2.6 ms cross-band. 8822E spur channels
   decline every fast path, fw included.
@@ -189,8 +210,14 @@ register writes instead of 8 + 32.
 
 The one real divergence is the *default shape*: the **E** derives per-path
 references from the efuse power-by-rate table and walks `phy_reg_pg` for the
-diffs; the **C** uses a flat `JAGUAR3_TXPWR_REF_BASE_8822C` on both paths with
-no calibrated shape underneath. A caller table (`SetTxPowerRateDiffs`) replaces
+diffs; the **C** takes per-path 5 GHz references from the efuse too (`TxPwrPg8822c.h`,
+the vendor's MCS7 HT20 index before its regulatory limit), 6 dB under it, and one
+level for every rate. The 6 dB rest on one RTL8822CE on ch165, where two receivers
+got no MCS5 frame at the full index, 12 and 26 % 3 dB under it, and 99 and 51 % at
+6 dB; one RTL8812CU lost nothing extra at the full index (ch36 and ch165, one
+receiver close by) and gives the 6 dB up. That the missing DPK is the cause is an
+inference, not measured. On 2.4 GHz, or without a programmed table, both paths get the flat
+`JAGUAR3_TXPWR_REF_BASE_8822C`. A caller table (`SetTxPowerRateDiffs`) replaces
 that shape on either die. Note the 2SS consequence on the 2T2R C: the caller
 struct describes the 1SS ladder only, so MCS8..15 stay at the reference while
 MCS0..7 carries the caller's shape.

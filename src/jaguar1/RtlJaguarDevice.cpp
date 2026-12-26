@@ -1,5 +1,6 @@
 #include "CancellableThread.h"
 #include "RtlJaguarDevice.h"
+#include "CckRssi.h"
 #include "AcTxQueue.h"
 #include "jaguar1/BeaconPort.h"
 #include "BeamformingSounder.h"
@@ -2068,10 +2069,16 @@ void RtlJaguarDevice::start_rx_loop(Action_ParsedRadioPacket packetProcessor, bo
        * average never crosses. */
       if (!p.RxAtrib.crc_err && p.RxAtrib.physt) {
         _rxq.add(p.RxAtrib.rssi[0], p.RxAtrib.snr[0], p.RxAtrib.evm[0]);
-        _rxpaths.add(p.RxAtrib.rssi, p.RxAtrib.snr, p.RxAtrib.evm,
-                     _eepromManager->numTotalRfPath);
-        if (_cfg.tuning.cfo_track)
-          _cfo.add(p.RxAtrib.cfo_tail); /* closed-loop CFO input (#217) */
+        /* A CCK report is one combined power with no per-path split and no
+         * CFO tail: fed to the per-chain window it would count every chain
+         * but A as silent, and its zero CFO would dilute the average exactly
+         * as a missing report does. */
+        if (!devourer::jaguar1::is_cck_desc_rate(p.RxAtrib.data_rate)) {
+          _rxpaths.add(p.RxAtrib.rssi, p.RxAtrib.snr, p.RxAtrib.evm,
+                       _eepromManager->numTotalRfPath);
+          if (_cfg.tuning.cfo_track)
+            _cfo.add(p.RxAtrib.cfo_tail); /* closed-loop CFO input (#217) */
+        }
       }
       /* CCX TX report (DEVOURER_TX_REPORT / SPE_RPT feedback): C2H id 0x03,
        * 8812/8821 format (byte0=id, byte1=seq, 6-byte payload) — decode +
@@ -2410,6 +2417,7 @@ devourer::AdapterCaps RtlJaguarDevice::GetAdapterCaps() {
    * measured working on all four dies — 8821A included; the 8814A die keeps
    * the vendor retry carve-out (knob inert). */
   c.ack_responder_ok = true;
+  c.blockack_rx_ok = true;
   c.rx_mac_filters_ok = true;
   c.tx_ac_lifetime_ok = ac_queue_ok();
   c.tx_retry_limit_ok = _eepromManager->version_id.ICType != CHIP_8814A;

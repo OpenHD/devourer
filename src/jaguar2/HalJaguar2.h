@@ -58,6 +58,9 @@ public:
    * use). 0xFF where unprogrammed / out of range. Used for the crystal-cap
    * default (logical 0xB9). */
   uint8_t efuse_logical_byte(uint16_t off);
+  /* Whether every byte of the last walk was answered. A byte that is not reads
+   * 0xFF, the same as an EFUSE that is blank there. */
+  bool efuse_complete() const { return _efuse_complete; }
 
   /* Per-unit MAC at logical EFUSE offset 0x107 — the same offset on both dies
    * (hal_pg.h: EEPROM_MAC_ADDR_8822BU == EEPROM_MAC_ADDR_8821CU; why the MAC
@@ -203,8 +206,18 @@ public:
 
   /* Classic 8-byte H2C over the HMEBOX mailboxes (msg at 0x1d0+box*4, ext at
    * 0x1f0+box*4, REG_HMETFR 0x1cc busy bits) — the rtw_halmac_send_h2c wire,
-   * distinct from the 32-byte h2c-pkt queue MacInit uses. */
-  void send_h2c_raw(uint32_t msg, uint32_t msg_ext);
+   * distinct from the 32-byte h2c-pkt queue MacInit uses. False = not sent: the
+   * box was still unread, the write failed, or it is a channel switch and an
+   * earlier failed write may have put _h2c_box out of step. Throws when this
+   * write failed and may have arrived. */
+  bool send_h2c_raw(uint32_t msg, uint32_t msg_ext);
+  /* After a firmware download: the firmware starts again at box 0, and no switch
+   * of the session before it is still to come. */
+  void h2c_box_reset() {
+    _h2c_box = 0;
+    _h2c_unsure = false;
+    _fw_sw_pending = 0;
+  }
 
   /* Firmware-offloaded channel switch — H2C 0x1D SINGLE_CHANNELSWITCH_V2
    * (central ch, primary-ch idx, bw, IQK_UPDATE_EN), the switch the vendor
@@ -213,15 +226,17 @@ public:
    * bench: docs/experiments/kernel-channel-switch-offload.md) and reports C2H
    * CUR_CHANNEL; devourer corroborates by polling the RF18 channel field
    * instead, so TX-only sessions need no C2H drain — and the confirm read
-   * doubles as the compose-cache re-prime. Returns false when the readback
-   * never lands (caller falls back to the software path). 8822B only. */
+   * doubles as the compose-cache re-prime. Returns false when the command could
+   * not be sent (caller falls back to the full path). 8822B only. */
   bool fw_channel_switch(uint8_t central, uint8_t pri_ch_idx, uint8_t bw);
 
-  /* Corroborate the last fw_channel_switch on hardware (one RF18 read; a
-   * dwell has passed by the time this is called from the next hop). False =
+  /* Corroborate the last fw_channel_switch on hardware (one RF18 read when a
+   * dwell has passed; a late switch is waited for, at most 350 ms). False =
    * the firmware never landed the switch — caller resyncs via the full
    * path. */
   bool fw_switch_confirm();
+  /* Wait until the firmware has read every H2C box, at most 250 ms. */
+  void wait_h2c_read();
 
   /* Channel/BW register-canary dump for tests/hop_parity_check.sh — the same
    * grep format as the Jaguar1/Jaguar3 DumpCanary. Emitted by both the full
@@ -321,6 +336,11 @@ private:
   uint32_t rf_read(uint8_t path, uint32_t addr);
   /* Masked RF write: full-mask -> direct LSSI write; else read-modify-write. */
   void rf_set(uint8_t path, uint32_t addr, uint32_t mask, uint32_t value);
+  /* the same, read back and written again if needed: a channel change's */
+  template <typename T> void put(uint16_t reg, T value);
+  void bb_update(uint16_t reg, uint32_t mask, uint32_t value,
+                 bool always = false);
+  void rf_put(uint8_t path, uint32_t addr, uint32_t value);
   /* phydm_rfe_ifem 2.4G/5G antenna-switch pins (rfe_type 0 path). */
   void rfe_ifem(uint8_t channel);
   /* phydm_igi_toggle_8822b: toggle 0xc50/0xe50 IGI to enter RX mode. */
@@ -381,6 +401,7 @@ private:
   int _last_838_nib = -1; /* 8822B 0x838[7:4] (20 MHz DFS-channel adjust) */
   bool _warned_uncharacterized = false; /* one-shot extended-channel warning */
   uint8_t _h2c_box = 0; /* round-robin HMEBOX index for send_h2c_raw */
+  bool _h2c_unsure = false; /* it may be out of step: no fw channel switch */
   uint8_t _fw_sw_pending = 0; /* central ch of an unconfirmed fw switch */
 
   /* fast_set_bandwidth cache: the values a full set_channel_bw computes for the
@@ -452,6 +473,7 @@ private:
   std::unique_ptr<Jaguar2PhyTables> _tables;
   ChipVersion _ver{};
   bool _aac_checked = false;
+  void reset_fa_cca_counters();
   uint32_t _last_fa = 0; /* last DIG-window false-alarm count (telemetry) */
   RxEnergy _energy{};    /* last DIG-window FA/CCA/IGI snapshot (telemetry) */
   /* Decoded logical EFUSE map, read once (a full physical walk is ~hundreds of
@@ -466,6 +488,7 @@ private:
   std::atomic<int> _txagc_shadow_ofdm{-1};
   std::atomic<int> _txagc_shadow_mcs7{-1};
   bool _efuse_valid = false;
+  bool _efuse_complete = false;
 
   /* 8821C CCK TX-filter defaults (0xa24/0xa28/0xaac) snapshotted from the BB
    * table at parameter-init POST; config_phydm_switch_channel_8821c restores

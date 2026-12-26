@@ -1,7 +1,10 @@
 #include "RadioManagementJaguar3.h"
 
 #include <array>
+#include <chrono>
 #include <cstdlib>
+#include <exception>
+#include <thread>
 #include <utility>
 
 #include "HopProf.h"         /* DEVOURER_HOP_PROF fast-retune stage timing */
@@ -47,6 +50,7 @@ void RadioManagementJaguar3::set_channel_bwmode(uint8_t channel,
    * SCO, TX DFIR, AGC tables, RXBB) — invalidate; the caches only ever mirror
    * fast-path writes (the J1 RadioManagementModule pattern). */
   invalidate_fast_caches();
+  (void)fw_switch_confirm(); /* a fw switch still on its way would undo this set */
 
   warn_uncharacterized(channel, central);
 
@@ -646,23 +650,43 @@ void RadioManagementJaguar3::invalidate_fast_caches() {
   _last_agc_key = -1;
   _rxbb_asserted = false;
   _cw_primed = false;
-  _fw_sw_pending = 0; /* a full set supersedes any in-flight fw switch */
 }
 
 bool RadioManagementJaguar3::fw_switch_confirm() {
   if (!_fw_sw_pending)
     return true;
-  const uint8_t want = _fw_sw_pending;
-  _fw_sw_pending = 0;
+  const uint8_t want = _fw_sw_pending; /* stays pending if a read throws */
   /* One RF-window read (path A RF18 mirror) — a dwell has passed since the
    * H2C, so a live firmware has long since landed the channel field. The
    * landed dword re-primes the window half of the compose cache. */
-  const uint32_t win_a =
-      _device.rtw_read32(static_cast<uint16_t>(0x3c00 + (0x18 << 2)));
-  if ((win_a & 0xffu) == want) {
+  uint32_t win_a = 0;
+  const auto landed = [&] {
+    win_a = _device.rtw_read32(static_cast<uint16_t>(0x3c00 + (0x18 << 2)));
+    if ((win_a & 0xffu) != want)
+      return false;
     _cw_rfwin_a = win_a;
+    _fw_sw_pending = 0;
     return true;
-  }
+  };
+  if (landed())
+    return true;
+  /* Late is not lost: an RTL8812CU's firmware took about 31 ms to read the second
+   * and third switch of a session and moved the radio up to 12 ms after that
+   * (later ones: about 1 ms); an RTL8822CE's, hopping every 10 ms, took over
+   * 25 ms for 1 in 100. Retuning over a switch still to come leaves the radio on
+   * its channel. So let the firmware read its boxes (0x1cc; no RF read meanwhile,
+   * it slows the switch), then look again. */
+  using clock = std::chrono::steady_clock;
+  const auto read_by = clock::now() + std::chrono::milliseconds(250);
+  while ((_device.rtw_read8(0x1cc) & 0x0f) && clock::now() < read_by)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  const auto land_by = clock::now() + std::chrono::milliseconds(100);
+  do {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (landed())
+      return true;
+  } while (clock::now() < land_by);
+  _fw_sw_pending = 0;
   _logger->warn("Jaguar3: fw channel switch to central {} never landed "
                 "(RF18 win=0x{:08x}) — resyncing via the full path",
                 want, win_a);
@@ -714,9 +738,20 @@ bool RadioManagementJaguar3::fast_retune(uint8_t channel,
         0x1du | (static_cast<uint32_t>(central) << 8) |
         (static_cast<uint32_t>((pri & 0xf) | (bw_code << 4)) << 16) |
         (0x02u << 24); /* IQK_UPDATE_EN; PWR_IDX_UPDATE stays 0 */
-    _send_h2c(msg, 0);
-    prof.mark("fw");
+    /* Stays if the send throws: the switch may be on its way (if not, the full
+     * path only waits in vain). */
     _fw_sw_pending = central;
+    try {
+      if (!_send_h2c(msg, 0)) {
+        _fw_sw_pending = 0;
+        return false; /* the firmware is busy: full path */
+      }
+    } catch (const std::exception &e) {
+      _logger->warn("Jaguar3: fw channel switch to central {}: {} - full path",
+                    central, e.what());
+      return false;
+    }
+    prof.mark("fw");
     _cw_primed = false; /* the fw rewrites RF18 under the compose cache */
     if (band_change) {
       _last_sco = 0xffffffff;
@@ -877,34 +912,19 @@ void RadioManagementJaguar3::set_mac_bw_txsc(ChannelWidth_t bw, uint8_t pri) {
   _device.rtw_write8(0x483, sc);
 }
 
-void RadioManagementJaguar3::set_tx_power_ref(uint8_t idx, bool zero_diffs) {
-  /* Writes the 0x1c90 TXAGC gate below — the fast path's composed 0x1c90
-   * cache would go stale. */
-  invalidate_fast_caches();
-  /* Override the 8822C TX-power reference on both RF paths (port of
-   * rtw8822c_set_write_tx_power_ref + zeroing the per-rate diffs). idx is a
-   * 7-bit power index (0..0x7f); higher = more power. Each txagc write must be
-   * preceded by clearing 0x1c90[15] (the txagc-write enable gate).
-   *   OFDM ref: 0x18e8 (A) / 0x41e8 (B), field [16:10] (mask 0x1fc00)
-   *   CCK  ref: 0x18a0 (A) / 0x41a0 (B), field [22:16] (mask 0x7f0000)
-   * Then zero the per-rate diff table at 0x3a00.. so every rate emits at the
-   * reference level (uniform max for a strong, simple test/link signal). */
-  if (idx > 0x7f)
-    idx = 0x7f;
-  auto wr = [this](uint16_t off, uint32_t mask, uint32_t v) {
-    _device.phy_set_bb_reg(0x1c90, 1u << 15, 0); /* txagc write enable */
-    _device.phy_set_bb_reg(off, mask, v);
-  };
-  wr(0x18e8, 0x1fc00, idx);
-  wr(0x41e8, 0x1fc00, idx);
-  wr(0x18a0, 0x7f0000, idx);
-  wr(0x41a0, 0x7f0000, idx);
+void RadioManagementJaguar3::set_tx_power_ref(uint8_t ref_a, uint8_t ref_b,
+                                              bool zero_diffs) {
+  apply_tx_power_refs(ref_a, ref_b);
+  /* Zero the per-rate diff table at 0x3a00.. so every rate emits at the
+   * reference level. Each write needs the txagc-write gate 0x1c90[15] clear. */
   if (zero_diffs)
-    for (uint16_t off = 0x3a00; off <= 0x3a7c; off += 4)
-      wr(off, 0xffffffff, 0x0);
-  _logger->info("Jaguar3: TX power reference set to 0x{:02x} ({}) "
+    for (uint16_t off = 0x3a00; off <= 0x3a7c; off += 4) {
+      _device.phy_set_bb_reg(0x1c90, 1u << 15, 0);
+      _device.phy_set_bb_reg(off, 0xffffffff, 0x0);
+    }
+  _logger->info("Jaguar3: TX power reference set to A 0x{:02x} B 0x{:02x} "
                 "(per-rate diffs {})",
-                idx, "both paths", zero_diffs ? "zeroed" : "kept");
+                ref_a, ref_b, zero_diffs ? "zeroed" : "kept");
 }
 
 /* Map a phy_reg_pg pseudo-address to the four MGN_* rates it encodes (byte i of

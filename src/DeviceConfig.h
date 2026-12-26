@@ -321,7 +321,7 @@ struct DeviceConfig {
      * endpoints by Jaguar1 on the RTL8812A and Jaguar2 on the RTL8822B,
      * and by the RTL8733B backend (through its existing QSEL endpoint map);
      * Jaguar3 already puts DATA on BE whenever it has three endpoints
-     * (jaguar3/TxQueueMap.h). Unmeasured parts sharing that code (8814A,
+     * or is on PCIe (jaguar3/TxQueueMap.h). Unmeasured parts sharing that code (8814A,
      * 8821A, 8821C, two-endpoint adapters) log that it is not applied;
      * other backends ignore it. AdapterCaps::tx_ac_lifetime_ok says whether
      * the lifetime reaches DATA on this adapter. Default off: descriptors and endpoints
@@ -514,6 +514,12 @@ struct DeviceConfig {
   /* ---- Bring-up / calibration experiment gates ------------------------ */
   struct Tuning {
     bool skip_iqk = false;          /* env: DEVOURER_SKIP_IQK (J2, J3) */
+    /* env: DEVOURER_SKIP_BAND_IQK - 8822B: SetMonitorChannel does not run the IQK
+     * again on a change between 2.4 and 5 GHz, so the bring-up band's stays: 1-2 dB
+     * worse TX EVM on ch 1 after a 5 GHz bring-up, on one 8812BU. For a caller that
+     * changes band often: the IQK makes a change 5 to 10 times as long, half a
+     * second at USB 2 (src/jaguar2/CLAUDE.md). The bring-up's own IQK still runs. */
+    bool skip_band_iqk = false;
     bool force_iqk = false;         /* env: DEVOURER_FORCE_IQK (J1) */
     bool disable_iqk = false;       /* env: DEVOURER_DISABLE_IQK (J1) */
     bool skip_txpwr = false;        /* env: DEVOURER_SKIP_TXPWR (J1, J2) */
@@ -555,7 +561,7 @@ struct DeviceConfig {
      * Jaguar3 dies (8822C, 8822E): 0 = off (software compose path), 1 = firmware switch for
      * intra-band 20/40 MHz hops, 2 = additionally accept cross-band hops
      * (the firmware reprograms the band block; TXAGC baseline stays the
-     * bring-up band's — active power knobs re-fold). Bench + protocol:
+     * bring-up band's, except on the 8822C — active power knobs re-fold). Bench + protocol:
      * docs/experiments/kernel-channel-switch-offload.md. */
     int fastretune_fw = 0;
     /* env: DEVOURER_KFR_OFLD — Kestrel FastRetune firmware IO-offload (mac_ax
@@ -681,6 +687,8 @@ struct DeviceConfig {
     /* env: DEVOURER_TEARDOWN_POWER_DOWN=0|1 — Jaguar1: run the die's
      * card-disable power sequence at Stop()/destruction (default on), instead
      * of leaving the chip in ACT with its RF front end live indefinitely.
+     * Jaguar2 on USB: at destruction only (its Stop() leaves the chip up);
+     * on PCIe it always powers down, since that is what stops its DMA.
      *
      * Turning it OFF is what a post-mortem needs: a powered-down chip answers
      * every register read with the CARDEMU fill (0xEA...), so the state a
@@ -717,8 +725,8 @@ struct DeviceConfig {
      * against the vendor driver's end state. */
     std::string replay_wseq;
     /* env: DEVOURER_TX_QSEL — EXPERIMENTAL (A-MPDU spike, tests/ampdu_spike):
-     * override the data TX-descriptor QSEL (default 0x12 = MGMT queue, the
-     * monitor-inject convention). Data-queue values are the TID (0..7);
+     * override the data TX-descriptor QSEL (default: 0x12 = MGMT queue, the
+     * monitor-inject convention, or BE where DATA rides it, see data_on_be). Data-queue values are the TID (0..7);
      * hardware A-MPDU formation is expected only on data queues. */
     std::optional<uint8_t> tx_qsel;
     /* env: DEVOURER_TX_RATEID — EXPERIMENTAL (retry-ladder probe,

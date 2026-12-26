@@ -35,28 +35,38 @@ public:
   void pwr_track(int current_ofdm_index) override;
 
 private:
-  /* MIX_MODE split (get_mix_mode_tx_agc_bb_swing_offset_8822b) + register
-   * write for one path: coarse swing -> 0xc94/0xe94[29:25] TXAGC, remnant ->
+  /* MIX_MODE split (get_mix_mode_tx_agc_bb_swing_offset_8822b) for one path,
+   * then the write of what is not there yet: coarse swing -> 0xc94/0xe94[29:25] TXAGC, remnant ->
    * 0xc1c/0xe1c[31:21] BB scale via tx_scaling_table_jaguar. */
-  void pwr_track_write(uint8_t path, int swing, int current_ofdm_index);
+  void pwr_track_target(uint8_t path, int swing, int current_ofdm_index);
+  void pwr_track_write(uint8_t path);
 
   /* --- MASKDWORD/RF primitives (dm API shims) --- */
   uint32_t bb_get(uint16_t addr, uint32_t mask);
   void bb_set(uint16_t addr, uint32_t mask, uint32_t data);
   uint32_t r32(uint16_t addr) { return _device.rtw_read32(addr); }
-  void w32(uint16_t addr, uint32_t v) { _device.rtw_write32(addr, v); }
-  void w8(uint16_t addr, uint8_t v) { _device.rtw_write8(addr, v); }
+  /* Written, read back, and written again if it is not there; false if the chip
+   * could not be reached. */
+  template <typename T> bool hold(uint16_t addr, T v);
+  void w32(uint16_t addr, uint32_t v);
+  void w8(uint16_t addr, uint8_t v) { hold<uint8_t>(addr, v); }
+  bool rf_hold(uint8_t path, uint32_t addr, uint32_t v);
   uint32_t rf_get(uint8_t path, uint32_t addr); /* direct-BB read, 20-bit */
   void rf_set(uint8_t path, uint32_t addr, uint32_t mask, uint32_t data);
   void rf_set_check(uint8_t path, uint16_t addr, uint32_t data);
 
   /* --- setup / backup / restore --- */
-  void backup_mac_bb(uint32_t *mac_bk, uint32_t *bb_bk,
-                     const uint32_t *mac_reg, const uint32_t *bb_reg);
-  void backup_rf(uint32_t rf_bk[][2], const uint32_t *reg);
-  void restore_mac_bb(const uint32_t *mac_bk, const uint32_t *bb_bk,
-                      const uint32_t *mac_reg, const uint32_t *bb_reg);
-  void restore_rf(const uint32_t *reg, uint32_t rf_bk[][2]);
+  /* What the IQK overwrites. `valid` from before its first write until all of it
+   * is back, so also after a run that a failed read broke off: a new backup
+   * would then be one of the IQK's own settings. */
+  struct Backup {
+    bool valid = false;
+    uint32_t mac[2], bb[21], rf[5][2];
+  } _bk;
+  void backup();
+  bool restore();
+  bool undo(); /* after a run broken off; false = still not back */
+  void iqk_run();
   void agc_bnd_int();
   void bb_reset();
   void afe_setting(bool do_iqk);
@@ -103,14 +113,17 @@ private:
   uint8_t _lna_idx = 0;
   bool _isbnd = false;
   uint32_t _tmp_gntwl = 0;
+  bool _gnt_taken = false; /* _tmp_gntwl holds the grant to give back */
 
   /* --- thermal TX-power tracking state --- */
   uint8_t _pt_baseline = 0xff; /* efuse 0xBA; 0xff = disabled */
   uint8_t _pt_channel = 0;     /* for band-table select each tick */
+  uint8_t _pt_agc[2] = {};  /* what 0xc97/0xe97 should hold */
+  uint16_t _pt_bb[2] = {};  /* what 0xc1e/0xe1e should hold */
   uint8_t _pt_default_ofdm = 24; /* reverse-mapped 0xc1c[31:21]; 24 = 0 dB */
   int _pt_avg[2][4] = {};        /* AVG_THERMAL_NUM_8822B=4 rolling window */
   int _pt_avg_idx[2] = {};
-  int _pt_last_swing[2] = {0x7fffffff, 0x7fffffff}; /* write-on-change */
+  int _pt_last_swing[2] = {0x7fffffff, 0x7fffffff}; /* new target on change */
 };
 
 } /* namespace jaguar2 */

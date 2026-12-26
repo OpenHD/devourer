@@ -68,6 +68,13 @@ public:
     return read32(static_cast<uint16_t>(addr));
   }
 
+  /* Checked indirect reads. Without an independent transfer status (MMIO),
+   * an all-ones completion is ambiguous. USB can confirm it as data. */
+  virtual bool try_read32_wide(uint32_t addr, uint32_t &out) {
+    out = read32_wide(addr);
+    return out != 0xffffffffu;
+  }
+
   /* ---- pipelined register writes ----
    * Inside a write batch, register writes are submitted as asynchronous
    * in-order transfers and only a read (or a bulk transfer, or flush_writes)
@@ -99,8 +106,10 @@ public:
   virtual bool tx_async(uint8_t ep, uint8_t *buf, size_t len,
                         unsigned timeout_ms) = 0;
   /* Synchronous TX that blocks until the transport confirms consumption
-   * (USB: bulk completion; PCIe: hardware read-pointer / BCN kick). Returns
-   * bytes submitted or a negative error. */
+   * (USB: bulk completion; PCIe: hardware read-pointer / BCN kick) or the
+   * timeout is over. Returns bytes submitted or a negative error. On the 88xx
+   * PCIe plane a frame that is queued by then counts as submitted (an H2C
+   * command does not). */
   virtual int tx_sync(uint8_t ep, uint8_t *buf, size_t len, int timeout_ms) = 0;
   /* End every tx_sync whose length is an exact bulk max-packet-size multiple
    * with a zero-length packet, which is how a bulk-OUT transfer of that

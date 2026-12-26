@@ -32,6 +32,17 @@ methods), `RadioManagementModule` (channel/BW/TX power, up to 4 RF paths),
   rising delta is the early warning, hence bucketed status rather than a
   fake temperature. On the 8814 the EFUSE baseline is read at the 8812
   offset, so absolute delta may be off; the trend is valid.
+- **CCK RX power is not in the per-path gain bytes.** A CCK frame's
+  PHY status reuses the OFDM layout's bytes with other meanings: the power is
+  the AGC report in byte 5 (`CckRssi.h`, the vendor's per-LNA table, one for
+  all three dies), and `gain_trsw`, SNR, EVM and the CFO tail are not written
+  for the frame. `FrameParser` therefore reports CCK as path-A power only
+  (`rssi[0]`, the rest 0), like the HalMAC generations' CCK page. Measured on
+  one 8812AU against ambient 2.4 GHz transmitters: the AGC-report figure holds
+  each transmitter to 1-4 dB sd at levels 30 dB apart, where `gain_trsw` read
+  about -80 dBm +/- 18 for every one of them. Its absolute level is the
+  vendor table's, not cross-checked here against an OFDM frame from the same
+  transmitter, and it floors at -94 dBm.
 - The 8812A/8821A have no LA capture block (the 8814A does).
 - The 8821A's VHT-LDPC RX is broken (field-reported; HT-LDPC fine); the
   8814A decodes LDPC but reports no per-frame flag (`ldpc_rx_flag=0`,
@@ -77,7 +88,21 @@ halt the MAC engines (`REG_CR`, `REG_RCR`), then the die's card-disable power
 sequence via the existing `HalPwrSeqCmdParsing` (`rtl8812_card_disable_flow` /
 `rtl8814A_` / `rtl8821A_`, dispatched exactly like `InitPowerOn` dispatches the
 enable flows). Both call sites are best-effort — a chip already off the bus
-makes the writes fail, which is fine on a teardown path.
+makes the writes fail, which is fine on a teardown path. On the 8812/8821
+`PowerOff()` follows the kernel's `hal_poweroff_8812au`: it skips the
+card-disable when the MAC was neither found powered at init nor powered on
+by the session, and clears
+`APDM_HPDN` (0x04 BIT15) around the flow. An RTL8812AU-VS (0bda:881a) has that
+bit set from EFUSE; without the clear it dropped off USB at every stop, and a
+card-disable on its unpowered MAC latched 0x05=0x83. From that state this
+driver's enable flow and the svpcom v5.2.20 kernel driver's both timed out
+until a power cycle (one 881a; other drivers and dies untested).
+
+The same bit is cleared around the MAC reset in `RtlAdapter::rtl8812au_hw_reset`
+(APFM_OFF on 0x05). That reset runs at init when `REG_MCUFWDL` BIT7 says the
+chip was left with firmware running by an owner that never powered it off
+(a crash, SIGKILL, or a host that exits without `Stop()`). Without the clear
+the 881a dropped off USB at that init, every time.
 
 This is not tidiness: left in ACT the chip keeps its RF front end live
 indefinitely after the owning process exits, and an autonomously-airing beacon

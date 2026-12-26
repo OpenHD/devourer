@@ -54,12 +54,19 @@
 #include "RtlAdapter.h"
 #include "SignalStop.h"
 #include "UsbOpen.h"
+#if defined(DEVOURER_HAVE_KESTREL)
+#include "kestrel/KestrelUsb3Switch.h"
+#endif
+#if defined(DEVOURER_HAVE_JAGUAR2_8822B)
+#include "jaguar2/Jaguar2Usb3Switch.h"
+#endif
 #include "WiFiDriver.h"
 #include "IRtlRadio.h"
 #include "env_config.h"
 #include "usb_select.h"
 #if defined(DEVOURER_HAVE_PCIE)
 #include "PcieTransport.h"
+#include "pcie_env.h"
 #endif
 
 #define USB_VENDOR_ID 0x0bda
@@ -1500,7 +1507,7 @@ int main(int argc, char **argv) {
    * (tests/pcie_vfio_bind.sh). Minimal RX flow: transport -> factory -> Init;
    * the USB-side pollers/sweep extras are not wired on this branch (yet). */
   if (const char *bdf = std::getenv("DEVOURER_PCIE_BDF")) {
-    devourer::PcieTransport::Config pcfg;
+    devourer::PcieTransport::Config pcfg = pcie_config_from_env();
     if (const char *pp = std::getenv("DEVOURER_PCIE_RX_POLL_US"))
       pcfg.rx_poll_us = std::atoi(pp);
     /* DEVOURER_PCIE_NO_MSI=1 — force the fixed-interval polled RX loop
@@ -1687,6 +1694,42 @@ int main(int argc, char **argv) {
     session.adopt_handle(dev_handle);
     return 1;
   }
+  /* DEVOURER_KESTREL_USB3=1: move an 8852C found at USB 2 onto USB 3 before
+   * bring-up (opt-in; contract in src/kestrel/KestrelUsb3Switch.h). Any other
+   * value, empty included, leaves the adapter alone. Not on a wrapped fd: it
+   * cannot follow a re-enumeration. */
+#if defined(DEVOURER_HAVE_KESTREL)
+  if (const char *usb3 = std::getenv("DEVOURER_KESTREL_USB3");
+      !termux_mode && usb3 != nullptr && std::string(usb3) == "1") {
+    rc = devourer::kestrel_usb3_switch_reopen(ctx, dev_handle, logger,
+                                              usb_lock);
+    devourer::Ev(*g_ev, "init.timing")
+        .f("stage", "demo.usb3_switch")
+        .f("ms", ms_since_start());
+    if (rc != 0) {
+      if (dev_handle != nullptr)
+        session.adopt_handle(dev_handle);
+      return 1;
+    }
+  }
+#endif
+  /* DEVOURER_JAGUAR2_USB3=1: the same for an RTL8812BU / 8822BU
+   * (jaguar2/Jaguar2Usb3Switch.h). */
+#if defined(DEVOURER_HAVE_JAGUAR2_8822B)
+  if (const char *usb3 = std::getenv("DEVOURER_JAGUAR2_USB3");
+      !termux_mode && usb3 != nullptr && std::string(usb3) == "1") {
+    rc = devourer::jaguar2_usb3_switch_reopen(ctx, dev_handle, logger,
+                                              usb_lock);
+    devourer::Ev(*g_ev, "init.timing")
+        .f("stage", "demo.usb3_switch")
+        .f("ms", ms_since_start());
+    if (rc != 0) {
+      if (dev_handle != nullptr)
+        session.adopt_handle(dev_handle);
+      return 1;
+    }
+  }
+#endif
   session.adopt_handle(dev_handle);
   session.adopt_lock(usb_lock);
 

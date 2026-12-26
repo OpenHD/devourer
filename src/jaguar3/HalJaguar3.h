@@ -15,6 +15,7 @@
 #include "PhyTableLoaderJaguar3.h"
 
 class InitTimer; /* src/InitTimer.h — stage timer for the bring-up */
+struct Jaguar3TxPowerTest;
 namespace jaguar3 {
 
 /* HalJaguar3 — Jaguar3 chip bring-up: power sequencing, queue/page/LLT init, BB /
@@ -63,6 +64,12 @@ public:
   void read_efuse_txpwr_base_8822e(uint8_t channel, uint8_t &base_a,
                                    uint8_t &base_b);
 
+  /* 8822C: the calibrated 5 GHz TXAGC reference of each RF path for `channel`
+   * (TxPwrPg8822c.h), from the map decoded during rtw_hal_init. 0xFF =
+   * unprogrammed, or a 2.4 GHz channel. */
+  void read_efuse_txpwr_ref_8822c(uint8_t channel, uint8_t &ref_a,
+                                  uint8_t &ref_b) const;
+
   /* Decoded chip identity (valid after read_chip_version). */
   struct ChipVersion {
     uint8_t cut = 0;       /* 0=A,1=B,... (BIT_GET_CHIP_VER) */
@@ -76,7 +83,7 @@ public:
    * src/AdapterHealth.h) — same holding-region window the rtw_hal_init cache
    * read uses; bypasses _efuse_cache. `len` must be sizeof(_efuse_cache).
    * Post-bring-up only, and 8822C ONLY: the 8822E's OTP is not reliably
-   * readable after TX/coex bring-up by design (see cache_efuse_8822e) — a
+   * readable after TX/coex bring-up by design (see cache_efuse) — a
    * stability probe there would flag healthy units. Returns false on 8822E. */
   bool probe_efuse_map(uint8_t *map, size_t len);
 
@@ -107,6 +114,7 @@ public:
   }
 
 private:
+  void pause_rx_dma(); /* PCIe, before the DMA enables are cleared */
   void power_off();           /* card-disable PWR_SEQ — reset from active state */
   void power_on();            /* card-enable PWR_SEQ */
   void init_rfk();            /* RF-calibration init (0x1B00 cal_init block) */
@@ -187,8 +195,18 @@ public:
   }
 
   /* Runtime H2C (host-to-firmware) over the HMEBOX mailboxes (port of
-   * rtw_fw_send_h2c_command): 8-byte command, round-robin across 4 boxes. */
-  void send_h2c_raw(uint32_t msg, uint32_t msg_ext);
+   * rtw_fw_send_h2c_command): 8-byte command, round-robin across 4 boxes.
+   * False = not sent: the box was still unread, the write failed, or it is a
+   * channel switch and an earlier failed write may have put _h2c_box out of step.
+   * Throws when this write failed and may have arrived. */
+  enum class H2cWait {
+    Vendor, /* 100 ms, _is_fw_read_cmd_down's */
+    Hop,    /* 3 ms, rtw88's: a hop has a full path to take */
+  };
+  bool send_h2c_raw(uint32_t msg, uint32_t msg_ext,
+                    H2cWait wait = H2cWait::Vendor);
+  /* Wait until the firmware has read every box; false after 400 ms. */
+  bool wait_h2c_read();
 
   /* Load a beacon into the page-0 beacon rsvd-page for TBTT auto-TX
    * (experimental — see RtlJaguar3Device::StartBeacon). */
@@ -200,20 +218,20 @@ public:
    * firmware's idle detection relies on the host reporting WL PHY activity every
    * ~2 s; without it the FW powers the RF down after ~30 s. Call periodically
    * during RX and TX. */
-  void fw_update_wl_phy_info();
+  bool fw_update_wl_phy_info();
 
   /* SET_PWR_MODE (H2C 0x20) = active / all-on (port of rtw_leave_lps_core:
    * mode 0, rlbm 0, smart_ps 0, awake_interval 1, pwr_state RTW_ALL_ON). Tells
    * the firmware to keep every power domain on instead of auto-entering power
    * save. Call at bring-up and periodically. */
-  void fw_set_pwr_mode_active();
+  bool fw_set_pwr_mode_active();
 
   /* Coex protocol H2C. query_bt_info (0x61) asks the FW to report BT state — on a
    * WiFi-only chip the FW then settles into "BT absent". tdma_off (0x60, all
    * params 0) disables coex time-division so the FW stops time-slicing the
    * antenna away from WLAN. */
-  void fw_coex_query_bt_info() { send_h2c_raw(0x61u | (1u << 8), 0); }
-  void fw_coex_tdma_off() { send_h2c_raw(0x60u, 0); }
+  bool fw_coex_query_bt_info() { return send_h2c_raw(0x61u | (1u << 8), 0); }
+  bool fw_coex_tdma_off() { return send_h2c_raw(0x60u, 0); }
 
 private:
 
@@ -227,8 +245,9 @@ private:
   /* One-shot decode of the logical EFUSE into _efuse_cache during rtw_hal_init,
    * where OTP access is reliable. RFE + per-channel TX-power base are then served
    * from the cache — the efuse is not reliably readable later (e.g. in InitWrite,
-   * after TX/coex bring-up). 8822E only; a no-op leaves the cache invalid. */
-  void cache_efuse_8822e();
+   * after TX/coex bring-up). */
+  void cache_efuse();
+  friend struct ::Jaguar3TxPowerTest; /* tests/jaguar3_txpower_8822c_selftest.cpp */
   uint8_t _efuse_cache[0x100];
   bool _efuse_cache_valid = false;
 
@@ -268,6 +287,7 @@ private:
   ChipVariant _variant;
   ChipVersion _ver{};
   uint8_t _h2c_box = 0; /* round-robin HMEBOX index for send_h2c_raw */
+  bool _h2c_unsure = false; /* it may be out of step: no fw channel switch */
 };
 
 } /* namespace jaguar3 */

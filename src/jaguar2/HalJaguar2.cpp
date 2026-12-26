@@ -342,9 +342,13 @@ void HalJaguar2::read_efuse_logical_map(uint8_t *map, uint16_t map_size,
   for (uint16_t i = 0; i < map_size; i++)
     map[i] = 0xFF;
 
+  _efuse_complete = true;
   auto rd = [this](uint16_t a) -> uint8_t {
     uint8_t d = 0xFF;
-    return _device.efuse_OneByteRead(a, &d) ? d : 0xFF;
+    if (_device.efuse_OneByteRead(a, &d))
+      return d;
+    _efuse_complete = false;
+    return 0xFF;
   };
 
   if (dump) {
@@ -594,43 +598,106 @@ void HalJaguar2::rf_set(uint8_t path, uint32_t addr, uint32_t mask,
     uint32_t orig = rf_read(path, addr);
     data = (orig & ~mask) | (value << bit_shift(mask));
   }
-  rf_write(path, addr, data);
+  rf_put(path, addr, data);
+}
+
+/* The writes of a full channel change, 8822B. A register write on an 8812BU can
+ * store something else (see reset_fa_cca_counters), and one of these stays until
+ * the next change: 0x838 or 0x808 gone wrong is a dead receiver. So each is read
+ * back, and written again if it is not there. A read that fails only means not
+ * checked: it must not break off a change halfway. */
+template <typename T> void HalJaguar2::put(uint16_t reg, T value) {
+  static_assert(sizeof(T) == 1 || sizeof(T) == 4);
+  for (int i = 0; i < 3; i++) {
+    if constexpr (sizeof(T) == 1)
+      _device.rtw_write8(reg, value);
+    else
+      _device.rtw_write32(reg, value);
+    try {
+      if ((sizeof(T) == 1 ? _device.rtw_read8(reg)
+                          : _device.rtw_read32(reg)) == value)
+        return;
+    } catch (const std::exception &) {
+      return;
+    }
+  }
+  _logger->warn("Jaguar2: register 0x{:04x} does not hold 0x{:x}", reg,
+                static_cast<uint32_t>(value));
+}
+
+/* A field that is right already is not written, which makes up for part of the
+ * reading back: most are, within a band. `always` is for a write that counts
+ * although the value is the same. */
+void HalJaguar2::bb_update(uint16_t reg, uint32_t mask, uint32_t value,
+                           bool always) {
+  uint32_t was = ~value;
+  try {
+    was = _device.rtw_read32(reg);
+  } catch (const std::exception &) {
+    if (mask != 0xffffffff)
+      throw; /* the other bits are not known; as phy_set_bb_reg */
+  }
+  const uint32_t now = (was & ~mask) | ((value << bit_shift(mask)) & mask);
+  if (always || now != was)
+    put<uint32_t>(reg, now);
+}
+
+/* rf_write for a full channel change. A wrong word here is a write to some other
+ * RF register, which reading back cannot undo. What goes wrong is the data of
+ * the transfer before, so that is made the word already there: done twice, it
+ * changes nothing. The reading back is also the settle time rf_write sleeps. */
+void HalJaguar2::rf_put(uint8_t path, uint32_t addr, uint32_t value) {
+  if (_variant != ChipVariant::C8822B) {
+    rf_write(path, addr, value);
+    return;
+  }
+  const uint16_t lssi = (path == 0) ? 0x0C90 : 0x0E90;
+  try {
+    (void)_device.rtw_read32(lssi);
+  } catch (const std::exception &) {
+  }
+  put<uint32_t>(lssi, ((addr & 0xff) << 20) | (value & 0x000fffffu));
 }
 
 /* phydm_rfe_ifem (rfe_type 0 path) — antenna-switch pins for 2.4G/5G. */
 void HalJaguar2::rfe_ifem(uint8_t channel) {
   const bool g2 = channel <= 14;
   if (g2) {
-    _device.phy_set_bb_reg(0x0cb0, 0xffffff, 0x745774);
-    _device.phy_set_bb_reg(0x0eb0, 0xffffff, 0x745774);
-    _device.phy_set_bb_reg(0x0cb4, 0x0000ff00, 0x57);
-    _device.phy_set_bb_reg(0x0eb4, 0x0000ff00, 0x57);
+    bb_update(0x0cb0, 0xffffff, 0x745774);
+    bb_update(0x0eb0, 0xffffff, 0x745774);
+    bb_update(0x0cb4, 0x0000ff00, 0x57);
+    bb_update(0x0eb4, 0x0000ff00, 0x57);
   } else {
-    _device.phy_set_bb_reg(0x0cb0, 0xffffff, 0x477547);
-    _device.phy_set_bb_reg(0x0eb0, 0xffffff, 0x477547);
-    _device.phy_set_bb_reg(0x0cb4, 0x0000ff00, 0x75);
-    _device.phy_set_bb_reg(0x0eb4, 0x0000ff00, 0x75);
+    bb_update(0x0cb0, 0xffffff, 0x477547);
+    bb_update(0x0eb0, 0xffffff, 0x477547);
+    bb_update(0x0cb4, 0x0000ff00, 0x75);
+    bb_update(0x0eb4, 0x0000ff00, 0x75);
   }
-  _device.phy_set_bb_reg(0x0cbc, 0x3f, 0x0);
-  _device.phy_set_bb_reg(0x0cbc, (1u << 11) | (1u << 10), 0x0);
-  _device.phy_set_bb_reg(0x0ebc, 0x3f, 0x0);
-  _device.phy_set_bb_reg(0x0ebc, (1u << 11) | (1u << 10), 0x0);
+  bb_update(0x0cbc, 0x3f, 0x0);
+  bb_update(0x0cbc, (1u << 11) | (1u << 10), 0x0);
+  bb_update(0x0ebc, 0x3f, 0x0);
+  bb_update(0x0ebc, (1u << 11) | (1u << 10), 0x0);
   /* antenna switch table: 2T2R => 2TX/2RX branch (rx_ant_status == BB_PATH_AB) */
   if (g2) {
-    _device.phy_set_bb_reg(0x0ca0, 0x0000ffff, 0xa501);
-    _device.phy_set_bb_reg(0x0ea0, 0x0000ffff, 0xa501);
+    bb_update(0x0ca0, 0x0000ffff, 0xa501);
+    bb_update(0x0ea0, 0x0000ffff, 0xa501);
   } else {
-    _device.phy_set_bb_reg(0x0ca0, 0x0000ffff, 0xa5a5);
-    _device.phy_set_bb_reg(0x0ea0, 0x0000ffff, 0xa5a5);
+    bb_update(0x0ca0, 0x0000ffff, 0xa5a5);
+    bb_update(0x0ea0, 0x0000ffff, 0xa5a5);
   }
 }
 
 void HalJaguar2::igi_toggle() {
-  uint32_t igi = _device.rtw_read32(0x0c50) & 0x7f;
-  _device.phy_set_bb_reg(0x0c50, 0x7f, igi - 2);
-  _device.phy_set_bb_reg(0x0c50, 0x7f, igi);
-  _device.phy_set_bb_reg(0x0e50, 0x7f, igi - 2);
-  _device.phy_set_bb_reg(0x0e50, 0x7f, igi);
+  const uint8_t igi = _device.rtw_read8(0x0c50) & 0x7f;
+  for (uint16_t reg : {0x0c50, 0x0e50}) {
+    if (_variant == ChipVariant::C8822B) {
+      put<uint8_t>(reg, (igi - 2) & 0x7f);
+      put<uint8_t>(reg, igi);
+    } else {
+      _device.phy_set_bb_reg(reg, 0x7f, igi - 2);
+      _device.phy_set_bb_reg(reg, 0x7f, igi);
+    }
+  }
 }
 
 void HalJaguar2::kfree_init() {
@@ -754,12 +821,12 @@ void HalJaguar2::kfree_apply(uint8_t channel) {
  * bank and both notch enables. The full path runs it on every 8822B set;
  * fast_retune runs it only when something is armed. */
 void HalJaguar2::notch_reset() {
-  _device.phy_set_bb_reg(0x087c, (1u << 13), 0x0);
-  _device.phy_set_bb_reg(0x0c20, (1u << 28), 0x0);
-  _device.phy_set_bb_reg(0x0e20, (1u << 28), 0x0);
+  bb_update(0x087c, (1u << 13), 0x0);
+  bb_update(0x0c20, (1u << 28), 0x0);
+  bb_update(0x0e20, (1u << 28), 0x0);
   for (uint16_t a = 0x880; a <= 0x89c; a += 4)
-    _device.rtw_write32(a, 0);
-  _device.phy_set_bb_reg(0x0874, 0x1, 0x0);
+    bb_update(a, 0xffffffff, 0);
+  bb_update(0x0874, 0x1, 0x0);
   _notch_armed = false;
 }
 
@@ -823,33 +890,33 @@ void HalJaguar2::spur_calibration(uint8_t channel, uint8_t cch, uint8_t bw) {
   for (int k = 0; k < 3; k++) {
     const uint32_t f_pt = f_base - 1 + static_cast<uint32_t>(k);
     for (int j = 0; j < 3; j++) {
-      _device.phy_set_bb_reg(0x0c00, 0xff, 0x4); /* 3-wire off */
-      _device.phy_set_bb_reg(0x0e00, 0xff, 0x4);
+      bb_update(0x0c00, 0xff, 0x4); /* 3-wire off */
+      bb_update(0x0e00, 0xff, 0x4);
       const uint32_t r910_15_12 =
           (_device.rtw_read32(0x0910) >> 12) & 0xf;
       /* path A */
-      _device.phy_set_bb_reg(0x0808, 0xff, 0x11);
-      _device.phy_set_bb_reg(0x0910, 0xffffffff, (1u << 22) | f_pt);
+      bb_update(0x0808, 0xff, 0x11);
+      bb_update(0x0910, 0xffffffff, (1u << 22) | f_pt);
       std::this_thread::sleep_for(std::chrono::microseconds(500));
       uint32_t v = _device.rtw_read32(0x0f44) & 0xffff;
       if (v > max_a)
         max_a = v;
-      _device.phy_set_bb_reg(0x0910, (1u << 22), 0x0);
+      bb_update(0x0910, (1u << 22), 0x0);
       if (r2t2r) { /* path B: freq_pt | BIT(16) */
-        _device.phy_set_bb_reg(0x0808, 0xff, 0x22);
-        _device.phy_set_bb_reg(0x0910, 0xffffffff,
+        bb_update(0x0808, 0xff, 0x22);
+        bb_update(0x0910, 0xffffffff,
                                (1u << 22) | (1u << 16) | f_pt);
         std::this_thread::sleep_for(std::chrono::microseconds(500));
         v = _device.rtw_read32(0x0f44) & 0xffff;
         if (v > max_b)
           max_b = v;
-        _device.phy_set_bb_reg(0x0910, (1u << 22), 0x0);
+        bb_update(0x0910, (1u << 22), 0x0);
       }
-      _device.phy_set_bb_reg(0x0c00, 0xff, 0x7); /* 3-wire on */
-      _device.phy_set_bb_reg(0x0e00, 0xff, 0x7);
-      _device.phy_set_bb_reg(0x0910, 0xf000, r910_15_12);
+      bb_update(0x0c00, 0xff, 0x7); /* 3-wire on */
+      bb_update(0x0e00, 0xff, 0x7);
+      bb_update(0x0910, 0xf000, r910_15_12);
       const uint8_t rx_ant = r2t2r ? 0x3 : 0x1;
-      _device.phy_set_bb_reg(0x0808, 0xff,
+      bb_update(0x0808, 0xff,
                              static_cast<uint32_t>(rx_ant << 4) | rx_ant);
       igi_toggle();
     }
@@ -869,8 +936,8 @@ void HalJaguar2::spur_calibration(uint8_t channel, uint8_t cch, uint8_t bw) {
    * even where no notch follows (f_int 0), so it alone marks the state armed
    * for fast_retune to clear. */
   _notch_armed = true;
-  _device.phy_set_bb_reg(0x082c, 0xff000, 0x97);
-  _device.phy_set_bb_reg(0x082c, 0xf000, 0x7);
+  bb_update(0x082c, 0xff000, 0x97);
+  bb_update(0x082c, 0xf000, 0x7);
   uint32_t f_int = 0;
   const uint32_t bw_mhz = bw == 1 ? 40 : bw == 2 ? 80 : 20;
   if (bw == 0) {
@@ -964,7 +1031,7 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
   _last_df18 = -1;
   _last_cck_key = -1;
   _last_838_nib = -1;
-  _fw_sw_pending = 0; /* the full set supersedes any in-flight fw switch */
+  (void)fw_switch_confirm(); /* a fw switch still on its way would undo this set */
 
   const uint8_t cch = central_ch(channel, bw, primary_ch_idx);
   warn_uncharacterized(channel, cch);
@@ -994,27 +1061,27 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
 
   uint32_t rf18 = rf_read(0, 0x18);
   const bool same_cch = (rf18 & 0xffu) == cch; /* see the RF18 edge below */
-  /* Clear band/MASKBYTE0 and bit 15, the LCK trigger: after do_lck the read
-   * can still show it set, and writing it back (on both paths, outside
+  /* Clear band/MASKBYTE0 and bit 15, the LCK trigger: after a do_lck that timed out
+   * the read can still show it set, and writing it back (on both paths, outside
    * do_lck's RTK/standby bracket) would kick a fresh LC calibration. */
   rf18 &= ~((1u << 18) | (1u << 17) | (1u << 15) | 0xffu);
   rf18 |= cch;
 
   if (g2) {
-    _device.phy_set_bb_reg(0x0958, 0x1f, 0x0);       /* AGC table idx 0 */
-    _device.phy_set_bb_reg(0x0860, 0x1ffe0000, 0x96a); /* fc for CFO tracking */
+    bb_update(0x0958, 0x1f, 0x0);       /* AGC table idx 0 */
+    bb_update(0x0860, 0x1ffe0000, 0x96a); /* fc for CFO tracking */
     if (cch == 14) {
-      _device.phy_set_bb_reg(0x0a24, 0xffffffff, 0x00006577);
-      _device.phy_set_bb_reg(0x0a28, 0x0000ffff, 0x0000);
+      bb_update(0x0a24, 0xffffffff, 0x00006577);
+      bb_update(0x0a28, 0x0000ffff, 0x0000);
     } else {
-      _device.phy_set_bb_reg(0x0a24, 0xffffffff, 0x384f6577);
-      _device.phy_set_bb_reg(0x0a28, 0x0000ffff, 0x1525);
+      bb_update(0x0a24, 0xffffffff, 0x384f6577);
+      bb_update(0x0a28, 0x0000ffff, 0x1525);
     }
   } else {
     /* 5G AGC table + fc (config_phydm_switch_channel_8822b 5G branch), defined
      * for every channel — see agc_table_5g / cfo_fc_5g. */
-    _device.phy_set_bb_reg(0x0958, 0x1f, agc_table_5g(cch));
-    _device.phy_set_bb_reg(0x0860, 0x1ffe0000, cfo_fc_5g(cch));
+    bb_update(0x0958, 0x1f, agc_table_5g(cch));
+    bb_update(0x0860, 0x1ffe0000, cfo_fc_5g(cch));
   }
 
   /* config_phydm_switch_band_8822b RxHP-with-SoML block (SoML is enabled at
@@ -1022,15 +1089,15 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
    * 0xc04/0xe04[21|18]=0. 2.4G SoML-on with rfe_type 3/5/8/17 keeps the
    * 0x08108492 defaults (vendor branch), other RFEs take the same values as
    * 5G. Kernel-parity state read back from the working driver at ch44. */
-  _device.phy_set_bb_reg(0x0c04, (1u << 21) | (1u << 18), 0x0);
-  _device.phy_set_bb_reg(0x0e04, (1u << 21) | (1u << 18), 0x0);
+  bb_update(0x0c04, (1u << 21) | (1u << 18), 0x0);
+  bb_update(0x0e04, (1u << 21) | (1u << 18), 0x0);
   if (!g2 || !(rfe_type == 3 || rfe_type == 5 || rfe_type == 8 ||
                rfe_type == 17)) {
-    _device.phy_set_bb_reg(0x08cc, 0xffffffff, 0x08108000);
-    _device.phy_set_bb_reg(0x08d8, (1u << 27), 0x0);
+    bb_update(0x08cc, 0xffffffff, 0x08108000);
+    bb_update(0x08d8, (1u << 27), 0x0);
   } else {
-    _device.phy_set_bb_reg(0x08cc, 0xffffffff, 0x08108492);
-    _device.phy_set_bb_reg(0x08d8, (1u << 27), 0x1);
+    bb_update(0x08cc, 0xffffffff, 0x08108492);
+    bb_update(0x08d8, (1u << 27), 0x1);
   }
 
   /* RF 0xBE[17:15] per-channel phase-noise / VCO-band setting (shared with
@@ -1054,26 +1121,26 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
   uint32_t v8ac = _device.rtw_read32(0x08ac);
   const uint8_t sub = static_cast<uint8_t>((primary_ch_idx & 0xf) << 2);
   if (bw == 1) { /* 40 MHz */
-    _device.phy_set_bb_reg(0x0a00, 1u << 4, primary_ch_idx == 1 ? 1 : 0);
+    bb_update(0x0a00, 1u << 4, primary_ch_idx == 1 ? 1 : 0);
     v8ac &= 0xFF3FF300;
     // The public offset is lower=1 / upper=2; the PHY uses
     // VHT_DATA_SC codes lower=2 / upper=1 for its primary 20 MHz.
     const uint8_t primary_sc = primary_ch_idx == 1 ? 2 : 1;
     v8ac |= ((primary_sc << 2) | 0x1u); /* CHANNEL_WIDTH_40 = 1 */
-    _device.phy_set_bb_reg(0x08ac, 0xffffffff, v8ac);
-    _device.phy_set_bb_reg(0x08c4, (1u << 30), 0x1);
+    bb_update(0x08ac, 0xffffffff, v8ac, true);
+    bb_update(0x08c4, (1u << 30), 0x1, true);
     rf18 &= ~((1u << 11) | (1u << 10));
     rf18 |= (1u << 11); /* RF BW 40M */
   } else if (bw == 2) { /* 80 MHz */
     v8ac &= 0xFCEFCF00;
     v8ac |= (sub | 0x2u); /* CHANNEL_WIDTH_80 = 2 */
-    _device.phy_set_bb_reg(0x08ac, 0xffffffff, v8ac);
-    _device.phy_set_bb_reg(0x08c4, (1u << 30), 0x1);
+    bb_update(0x08ac, 0xffffffff, v8ac, true);
+    bb_update(0x08c4, (1u << 30), 0x1, true);
     rf18 &= ~((1u << 11) | (1u << 10));
     rf18 |= (1u << 10); /* RF BW 80M */
     if (rfe_type == 2 || rfe_type == 3 || rfe_type == 17) {
-      _device.phy_set_bb_reg(0x0840, 0x0000f000, 0x6);
-      _device.phy_set_bb_reg(0x08c8, (1u << 10), 0x1);
+      bb_update(0x0840, 0x0000f000, 0x6);
+      bb_update(0x08c8, (1u << 10), 0x1);
     }
   } else if (bw == 5 || bw == 6) {
     /* CHANNEL_WIDTH_5 / _10 — narrowband baseband re-clock: small-BW
@@ -1111,9 +1178,9 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
       _logger->info("Jaguar2: tuning.nb_dac override — DAC code {:#x}",
                     *_cfg.tuning.nb_dac);
     }
-    _device.phy_set_bb_reg(0x08ac, 0xffffffff, v8ac);
-    _device.phy_set_bb_reg(0x08c4, (1u << 30), 0x0); /* ADC buffer clock */
-    _device.phy_set_bb_reg(0x08c8, (1u << 31), 0x1);
+    bb_update(0x08ac, 0xffffffff, v8ac, true);
+    bb_update(0x08c4, (1u << 30), 0x0, true); /* ADC buffer clock */
+    bb_update(0x08c8, (1u << 31), 0x1, true);
     /* No BB reset here, as in the vendor routine. One used to follow the
      * RF18 edge below (carried over from Jaguar3, which needs it) and undid
      * the synth's re-latch in most switches: the receiver then saw no
@@ -1128,21 +1195,21 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
      * 20 MHz but under the NB re-clock the mis-clocked CCK engine breaks the
      * demod. NB-gated pending 20/40/80 regression of the full band block. */
     if (g2) {
-      _device.phy_set_bb_reg(0x0808, (1u << 28), 0x1); /* CCK block on */
-      _device.phy_set_bb_reg(0x0454, (1u << 7), 0x0);  /* MAC CCK check off */
-      _device.phy_set_bb_reg(0x0a80, (1u << 18), 0x0); /* BB CCK check off */
-      _device.phy_set_bb_reg(0x0814, 0x0000FC00, 15);  /* CCA mask default (a 5G tune left 34) */
+      bb_update(0x0808, (1u << 28), 0x1); /* CCK block on */
+      bb_update(0x0454, (1u << 7), 0x0);  /* MAC CCK check off */
+      bb_update(0x0a80, (1u << 18), 0x0); /* BB CCK check off */
+      bb_update(0x0814, 0x0000FC00, 15);  /* CCA mask default (a 5G tune left 34) */
     } else {
-      _device.phy_set_bb_reg(0x0a80, (1u << 18), 0x1);
-      _device.phy_set_bb_reg(0x0454, (1u << 7), 0x1);
-      _device.phy_set_bb_reg(0x0808, (1u << 28), 0x0); /* CCK block off */
-      _device.phy_set_bb_reg(0x0814, 0x0000FC00, 34);  /* CCA mask 13.6us */
+      bb_update(0x0a80, (1u << 18), 0x1);
+      bb_update(0x0454, (1u << 7), 0x1);
+      bb_update(0x0808, (1u << 28), 0x0); /* CCK block off */
+      bb_update(0x0814, 0x0000FC00, 34);  /* CCA mask 13.6us */
     }
   } else { /* 20 MHz */
     v8ac &= 0xFFCFFC00;
     v8ac |= 0x0u; /* CHANNEL_WIDTH_20 = 0 */
-    _device.phy_set_bb_reg(0x08ac, 0xffffffff, v8ac);
-    _device.phy_set_bb_reg(0x08c4, (1u << 30), 0x1);
+    bb_update(0x08ac, 0xffffffff, v8ac, true);
+    bb_update(0x08c4, (1u << 30), 0x1, true);
     rf18 |= (1u << 11) | (1u << 10); /* RF BW 20M */
   }
   /* 2.4G at 20/40/80: undo a 5G narrowband tune's CCK-off (the branch above). Only the 5/10 MHz
@@ -1154,9 +1221,9 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
    * left alone: the bring-up leaves it 1 (vendor config_phydm_switch_band_8822b writes 0) and CCK
    * receives with it. 5G at 20/40/80 keeps the bring-up's CCK block, as before. */
   if (g2 && bw != 5 && bw != 6) {
-    _device.phy_set_bb_reg(0x0808, (1u << 28), 0x1); /* CCK block on */
-    _device.phy_set_bb_reg(0x0454, (1u << 7), 0x0);  /* MAC CCK check off */
-    _device.phy_set_bb_reg(0x0814, 0x0000FC00, 15);  /* CCA mask default */
+    bb_update(0x0808, (1u << 28), 0x1); /* CCK block on */
+    bb_update(0x0454, (1u << 7), 0x0);  /* MAC CCK check off */
+    bb_update(0x0814, 0x0000FC00, 15);  /* CCA mask default */
   }
 
   /* RF18 band bits, as the vendor's config_phydm_switch_band_8822b writes them
@@ -1191,14 +1258,14 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
    * the real value. A real channel change is its own edge and skips it. */
   if (bw == 5 || bw == 6 || same_cch) {
     const uint32_t rf18_alt = (rf18 & ~0xffu) | (cch == 1 ? 2u : 1u);
-    rf_write(0, 0x18, rf18_alt);
+    rf_put(0, 0x18, rf18_alt);
     if (r2t2r)
-      rf_write(1, 0x18, rf18_alt);
+      rf_put(1, 0x18, rf18_alt);
   }
 
-  rf_write(0, 0x18, rf18);
+  rf_put(0, 0x18, rf18);
   if (r2t2r)
-    rf_write(1, 0x18, rf18);
+    rf_put(1, 0x18, rf18);
 
   /* RF read-error debug toggle (RF_A 0xb8[19] 0->1) */
   rf_set(0, 0xb8, (1u << 19), 0);
@@ -1220,10 +1287,10 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
     } else if (bw == 2) { /* 80 MHz */
       a = 0x2; b = 0x1; n20 = 0x0;
     }
-    _device.phy_set_bb_reg(0x0948, (1u << 29) | (1u << 28), a);
-    _device.phy_set_bb_reg(0x094c, (1u << 29) | (1u << 28), b);
-    _device.phy_set_bb_reg(0x0c20, (1u << 31), n20);
-    _device.phy_set_bb_reg(0x0e20, (1u << 31), n20);
+    bb_update(0x0948, (1u << 29) | (1u << 28), a);
+    bb_update(0x094c, (1u << 29) | (1u << 28), b);
+    bb_update(0x0c20, (1u << 31), n20);
+    bb_update(0x0e20, (1u << 31), n20);
   }
 
   /* --- phydm_ccapar_by_rfe_8822b (CCA thresholds) --- RFE types
@@ -1234,16 +1301,16 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
   _cca_rfe_tab = rfe_type == 3 || rfe_type == 5 || rfe_type == 12 ||
                  rfe_type == 15 || rfe_type == 16 || rfe_type == 17 ||
                  rfe_type == 19;
-  _device.phy_set_bb_reg(0x082c, 0xffffffff, cca_word(0, g2));
-  _device.phy_set_bb_reg(0x0830, 0xffffffff, cca_word(1, g2));
-  _device.phy_set_bb_reg(0x0838, 0xffffffff,
+  bb_update(0x082c, 0xffffffff, cca_word(0, g2));
+  bb_update(0x0830, 0xffffffff, cca_word(1, g2));
+  bb_update(0x0838, 0xffffffff,
                          (cca_word(2, g2) & ~0xf0u) | (cca_838_nib(cch, bw) << 4));
 
   /* RX-path toggle (0x808 MASKBYTE0) to leave RX dead-zone, then IGI. rx_ant
    * = A+B (0x3) for 2T2R => 0x33 (CCK+OFDM both paths). */
   uint8_t rx_ant = r2t2r ? 0x3 : 0x1;
-  _device.phy_set_bb_reg(0x0808, 0xff, 0x0);
-  _device.phy_set_bb_reg(0x0808, 0xff, rx_ant | (rx_ant << 4));
+  bb_update(0x0808, 0xff, 0x0, true);
+  bb_update(0x0808, 0xff, rx_ant | (rx_ant << 4), true);
   igi_toggle();
 
   /* phydm_spur_calibration_8822b — reset the NBI/CSI notch state, and on the
@@ -1362,6 +1429,10 @@ uint32_t HalJaguar2::cfo_fc_5g(uint8_t cch) {
 /* phydm_ccapar_by_rfe_8822b threshold word: row 0/1/2 = 0x82c/0x830/0x838,
  * column 2G/5G x 1R/2R, table by RFE type (_cca_rfe_tab, set by the full
  * path). */
+static bool is_dfs(uint8_t cch) {
+  return (cch >= 52 && cch <= 64) || (cch >= 100 && cch <= 144);
+}
+
 uint32_t HalJaguar2::cca_word(int row, bool g2) const {
   static const uint32_t cca_ifem[3][4] = {
       {0x75C97010, 0x75C97010, 0x75C97010, 0x75C97010}, /* 0x82c */
@@ -1381,7 +1452,7 @@ uint32_t HalJaguar2::cca_word(int row, bool g2) const {
 /* 0x838[7:4]: the table value, or 0x5 at 20 MHz on a DFS channel (the
  * vendor's phydm_ccapar_by_rfe_8822b tail). */
 uint32_t HalJaguar2::cca_838_nib(uint8_t cch, uint8_t bw) const {
-  if (bw == 0 && ((cch >= 52 && cch <= 64) || (cch >= 100 && cch <= 144)))
+  if (bw == 0 && is_dfs(cch))
     return 0x5;
   return (cca_word(2, cch <= 14) >> 4) & 0xf;
 }
@@ -1477,18 +1548,52 @@ bool HalJaguar2::fast_set_bandwidth(uint8_t bw) {
   return true;
 }
 
-void HalJaguar2::send_h2c_raw(uint32_t msg, uint32_t msg_ext) {
+/* A box still unread after the wait is left alone and the command dropped, as rtw88
+ * and the vendor driver do: the firmware reads the boxes in turn, and one written
+ * over puts it out of step with this counter for the rest of the session. The wait
+ * is rtw88's 3 ms, not the vendor's 100: only a hop sends here, and it has a full
+ * path to take. */
+bool HalJaguar2::send_h2c_raw(uint32_t msg, uint32_t msg_ext) {
   const uint8_t box = _h2c_box & 0x3;
   const uint16_t box_reg = static_cast<uint16_t>(0x1d0 + box * 4);
   const uint16_t box_ex_reg = static_cast<uint16_t>(0x1f0 + box * 4);
-  for (int i = 0; i < 30; ++i) { /* mirrors the vendor's 100 µs × N poll */
-    if (((_device.rtw_read8(0x1cc) >> box) & 0x1) == 0)
-      break;
+  if (_h2c_unsure && (msg & 0xff) == 0x1d)
+    return false;
+  using clock = std::chrono::steady_clock;
+  const auto by = clock::now() + std::chrono::milliseconds(3);
+  for (bool last = false; (_device.rtw_read8(0x1cc) >> box) & 0x1;) {
+    if (last) {
+      _logger->warn("Jaguar2: H2C 0x{:02x} dropped, the firmware has not read "
+                    "box {} yet", msg & 0xff, box);
+      return false;
+    }
     std::this_thread::sleep_for(std::chrono::microseconds(100));
+    last = clock::now() >= by; /* one more look, however long the sleep took */
   }
-  _device.rtw_write32(box_ex_reg, msg_ext); /* ext first, msg triggers */
-  _device.rtw_write32(box_reg, msg);
+  if (!_device.rtw_write32(box_ex_reg, msg_ext)) /* ext first, msg triggers */
+    return false;
+  if (!_device.rtw_write32(box_reg, msg)) {
+    /* Did it arrive? Unread, or another command in the box (it keeps its last one):
+     * known. If not, the firmware still waits at this box, so stay there. */
+    bool unread = false, same = true;
+    try {
+      unread = (_device.rtw_read8(0x1cc) >> box) & 0x1;
+      same = unread || _device.rtw_read32(box_reg) == msg;
+    } catch (const std::exception &) {
+    }
+    if (!same)
+      return false;
+    /* Read already, or never there and the same command as four before. If this
+     * counter is now wrong, a later switch can wait in a box and move the radio at
+     * any time: send none until the next bring-up. */
+    if (!unread) {
+      _h2c_unsure = true;
+      _h2c_box = static_cast<uint8_t>((_h2c_box + 1) & 0x3);
+      throw std::runtime_error("the write of an H2C failed, it may have arrived");
+    }
+  }
   _h2c_box = static_cast<uint8_t>((_h2c_box + 1) & 0x3);
+  return true;
 }
 
 bool HalJaguar2::fw_channel_switch(uint8_t central, uint8_t pri_ch_idx,
@@ -1509,23 +1614,59 @@ bool HalJaguar2::fw_channel_switch(uint8_t central, uint8_t pri_ch_idx,
                                               ((bw & 0xf) << 4))
                         << 16) |
                        (0x02u << 24);
-  send_h2c_raw(msg, 0);
+  /* Stays if the send throws: the switch may be on its way (if not, the full path
+   * only waits in vain). */
   _fw_sw_pending = central;
+  try {
+    if (!send_h2c_raw(msg, 0)) {
+      _fw_sw_pending = 0;
+      return false;
+    }
+  } catch (const std::exception &e) {
+    _logger->warn("Jaguar2: fw channel switch to central {}: {} - full path",
+                  central, e.what());
+    return false;
+  }
   /* The firmware rewrites RF18 (and band/AGC state) under the sw caches. */
   _cw_primed = false;
   return true;
 }
 
+void HalJaguar2::wait_h2c_read() {
+  using clock = std::chrono::steady_clock;
+  const auto by = clock::now() + std::chrono::milliseconds(250);
+  while ((_device.rtw_read8(0x1cc) & 0x0f) && clock::now() < by)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
 bool HalJaguar2::fw_switch_confirm() {
   if (!_fw_sw_pending)
     return true;
-  const uint8_t want = _fw_sw_pending;
-  _fw_sw_pending = 0;
-  const uint32_t rf18 = rf_read(0, 0x18);
-  if ((rf18 & 0xff) == want) {
+  const uint8_t want = _fw_sw_pending; /* stays pending if a read throws */
+  uint32_t rf18 = 0;
+  const auto landed = [&] {
+    rf18 = rf_read(0, 0x18);
+    if ((rf18 & 0xff) != want)
+      return false;
     _rf18_cache = rf18; /* doubles as the compose-cache RF18 re-prime */
+    _fw_sw_pending = 0;
     return true;
-  }
+  };
+  if (landed())
+    return true;
+  /* Late is not lost: an RTL8812BU's firmware took 109 ms to read the second
+   * switch of a session (later ones: about 9 ms). Retuning over a switch still to
+   * come leaves the radio on its channel. So let the firmware read its boxes
+   * (0x1cc; no RF read meanwhile, see fw_channel_switch), then look again. */
+  wait_h2c_read();
+  using clock = std::chrono::steady_clock;
+  const auto land_by = clock::now() + std::chrono::milliseconds(100);
+  do {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (landed())
+      return true;
+  } while (clock::now() < land_by);
+  _fw_sw_pending = 0;
   _logger->warn("Jaguar2: fw channel switch to central {} never landed "
                 "(RF18=0x{:05x}) — resyncing via the full path",
                 want, rf18);
@@ -1557,8 +1698,8 @@ bool HalJaguar2::fast_retune(uint8_t channel, uint8_t bw,
     devourer::HopProf prof(_logger->events(), _cfg.debug.hop_prof, "j2fw",
                            channel);
     /* Corroborate the PREVIOUS fw switch before issuing the next (a dwell
-     * has passed — one cheap RF18 read). A miss falls through to the full
-     * path so software state and hardware resync. */
+     * has passed — one cheap RF18 read, a wait only for a late one). A miss
+     * falls through to the full path so software state and hardware resync. */
     if (!fw_switch_confirm())
       return false;
     prof.mark("confirm");
@@ -1576,18 +1717,49 @@ bool HalJaguar2::fast_retune(uint8_t channel, uint8_t bw,
       notch_reset();
       _device.rtw_write32(0x082c, cca_word(0, cch <= 14));
     }
-    fw_channel_switch(cch, pri, bw);
+    if (!fw_channel_switch(cch, pri, bw))
+      return false; /* the firmware is busy: full path */
     prof.mark("fw");
+    /* The firmware rewrote the channel-keyed state (AGC table, fc, RF 0xBE,
+     * band) under the sw caches, on a same-band hop too — invalidate them
+     * all, or a later sw hop that maps to a cached value skips its write and
+     * keeps the firmware's. The next sw hop re-primes. */
+    _last_agc_bucket = -1;
+    _last_fc = 0xffffffff;
+    _last_rf_be = -1;
+    _last_df18 = -1;
+    _last_cck_key = -1;
+    /* ...and the RF18 fast_set_bandwidth would replay: the firmware wrote
+     * its own (and, in mode 2, possibly another band's). Decline the fast
+     * toggle until a full set re-captures it. */
+    _fbw_cache_valid = false;
+    _last_tuned_ch = channel;
+    /* The switch is on its way. Leaving by a failed read's exception would keep the
+     * caller on the old channel; the full path waits for it and sets everything. */
+    const auto still_reads = [&](const auto &step) {
+      try {
+        step();
+        return true;
+      } catch (const std::exception &e) {
+        _logger->warn("Jaguar2: a read failed after the fw channel switch to {} "
+                      "({}) — full path", cch, e.what());
+        return false;
+      }
+    };
     /* The firmware writes its own 0x838 CCA word during the switch — on a
      * DFS channel at 20 MHz that is 0x86666341 where the vendor driver
      * (and the full path) land 0x86666351 — so the DFS nibble is re-applied
-     * after it. Written straight after the H2C the host's word loses to
-     * the firmware's; 1 ms later it holds (8822BU, 36 -> 52, 3/3 at 1, 2
-     * and 3 ms). Host-side cost only: the switch itself is the firmware's,
-     * dead air is unchanged. 0x82c / 0x830 the firmware leaves alone.
+     * after it. The firmware writes its word about 0.2 ms after it has read the
+     * H2C, and that is 1 to 11 ms after the submit, the second switch of a
+     * session 109 ms (8822BU, 36 <-> 52, 100 <-> 149): so on a DFS channel wait
+     * for the read first. Elsewhere both write the same word. Host-side cost
+     * only: the switch itself is the firmware's, dead air is unchanged. 0x82c /
+     * 0x830 the firmware leaves alone.
      * 8822B only: the CCA table is that die's, the 8821C's 0x838 is its
      * PHY-table value and its fw hop is unmeasured. */
     if (_variant == ChipVariant::C8822B) {
+      if (is_dfs(cch) && !still_reads([&] { wait_h2c_read(); }))
+        return false;
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
       const int nib = static_cast<int>(cca_838_nib(cch, bw));
       const uint32_t w838 = (cca_word(2, cch <= 14) & ~0xf0u) |
@@ -1604,22 +1776,9 @@ bool HalJaguar2::fast_retune(uint8_t channel, uint8_t bw,
      * ch-36 bring-up's; with it RSSI at the bring-up's, SNR and EVM still short of it (the IQK
      * is the other band's, as on the sw path: src/jaguar2/CLAUDE.md). The 8821C's fw hop is
      * unmeasured. */
-    if (band_change && _coex_ant_5g >= 0)
-      coex_switch_antenna(cch > 14);
-    /* The firmware rewrote the channel-keyed state (AGC table, fc, RF 0xBE,
-     * band) under the sw caches, on a same-band hop too — invalidate them
-     * all, or a later sw hop that maps to a cached value skips its write and
-     * keeps the firmware's. The next sw hop re-primes. */
-    _last_agc_bucket = -1;
-    _last_fc = 0xffffffff;
-    _last_rf_be = -1;
-    _last_df18 = -1;
-    _last_cck_key = -1;
-    /* ...and the RF18 fast_set_bandwidth would replay: the firmware wrote
-     * its own (and, in mode 2, possibly another band's). Decline the fast
-     * toggle until a full set re-captures it. */
-    _fbw_cache_valid = false;
-    _last_tuned_ch = channel;
+    if (band_change && _coex_ant_5g >= 0 &&
+        !still_reads([&] { coex_switch_antenna(cch > 14); }))
+      return false;
     DVR_DEBUG(_logger, "Jaguar2: fw fast retune -> ch {} (central {})",
               channel, cch);
     /* No canary here: the switch is still executing in firmware — a dump
@@ -1655,7 +1814,7 @@ bool HalJaguar2::fast_retune(uint8_t channel, uint8_t bw,
   }
   prof.mark("prime");
   uint32_t rf18 = _rf18_cache & ~((1u << 18) | (1u << 17) | 0xffu);
-  /* 8822B: bit 15 is the LCK trigger, and a read taken after do_lck (the
+  /* 8822B: bit 15 is the LCK trigger, and a read during an LCK (the
    * prime above, or fw_switch_confirm's) can still show it set. Composed
    * into the cache it would ride every hop of the epoch and kick an LC
    * calibration each time — same hazard set_channel_bw clears. */
@@ -1813,30 +1972,35 @@ void HalJaguar2::config_trx_mode() {
     return;
   const uint8_t path = _ver.rf_2t2r ? 0x3 : 0x1; /* BB_PATH_AB or A */
 
+  /* Read back, as in a channel change: a band change runs this too. */
+  const auto set = [this](uint16_t reg, uint32_t mask, uint32_t value) {
+    bb_update(reg, mask, value, /*always=*/true);
+  };
+
   /* RF mode table (3-wire state per path: 0 shutdown/1 standby/2 TX/3 RX). */
-  _device.phy_set_bb_reg(0x0c08, 0x0000ffff, 0x3231);
+  set(0x0c08, 0x0000ffff, 0x3231);
   if (_ver.rf_2t2r)
-    _device.phy_set_bb_reg(0x0e08, 0x0000ffff, 0x3231);
+    set(0x0e08, 0x0000ffff, 0x3231);
 
   /* --- phydm_config_tx_path_8822b (antenna-path HW-block enable + TX logic
    * map). tx_path = AB (2T2R) or A (1T1R); tx_path_sel_1ss = A. --- */
-  _device.phy_set_bb_reg(0x093c, (1u << 19) | (1u << 18), 0x3);
-  _device.phy_set_bb_reg(0x080c, (1u << 29) | (1u << 28), 0x1);
-  _device.phy_set_bb_reg(0x080c, (1u << 30), 0x1); /* CCK TX path via 0xa07[7] */
-  _device.phy_set_bb_reg(0x080c, 0xff, (path << 4) | path);
+  set(0x093c, (1u << 19) | (1u << 18), 0x3);
+  set(0x080c, (1u << 29) | (1u << 28), 0x1);
+  set(0x080c, (1u << 30), 0x1); /* CCK TX path via 0xa07[7] */
+  set(0x080c, 0xff, (path << 4) | path);
   /* CCK TX path (phydm_config_cck_tx_path_8822b). The vendor calls
    * phydm_config_tx_path_8822b(dm, tx_path, tx_path_sel_1ss, tx_path_sel_1ss) —
    * i.e. tx_path_sel_cck == tx_path_sel_1ss == BB_PATH_A, so CCK is single-path A
    * (0xa04[31:28]=0x8) even on a 2T2R part. (devourer previously used the full
    * AB path 0xc here; the kernel reads 0x8.) */
-  _device.phy_set_bb_reg(0x0a04, 0xf0000000, 0x8);
+  set(0x0a04, 0xf0000000, 0x8);
   /* OFDM TX path (phydm_config_ofdm_tx_path_8822b, 1ss=A). */
-  _device.phy_set_bb_reg(0x093c, 0xfff00000, 0x001);
+  set(0x093c, 0xfff00000, 0x001);
   if (_ver.rf_2t2r) {
-    _device.phy_set_bb_reg(0x0940, 0xfff0, 0x043);
+    set(0x0940, 0xfff0, 0x043);
   } else {
-    _device.phy_set_bb_reg(0x0940, 0xf0, 0x1);
-    _device.phy_set_bb_reg(0x0940, 0xff00, 0x0);
+    set(0x0940, 0xf0, 0x1);
+    set(0x0940, 0xff00, 0x0);
   }
 
   /* phydm_somlrxhp_setting(true) — SoML (adaptive ML detection) ON, the
@@ -1844,37 +2008,37 @@ void HalJaguar2::config_trx_mode() {
    * previously left the table default 0 = SoML off, a state the vendor only
    * uses for specific RFE types). The band-specific RxHP companion values
    * (0x8cc/0x8d8) are set in set_channel_bw's band block. */
-  _device.phy_set_bb_reg(0x19a8, 0xffffffff, 0xd90a0000);
+  set(0x19a8, 0xffffffff, 0xd90a0000);
 
   /* --- phydm_config_rx_path_8822b(AB) --- */
-  _device.phy_set_bb_reg(0x0a2c, (1u << 22), 0x0); /* disable MRC CCK CCA */
-  _device.phy_set_bb_reg(0x0a2c, (1u << 18), 0x0); /* disable MRC CCK barker */
-  _device.phy_set_bb_reg(0x0a04, 0x0f000000, 0x0); /* CCK RX path A first */
-  _device.phy_set_bb_reg(0x0808, 0xff, (path << 4) | path); /* RX path enable */
+  set(0x0a2c, (1u << 22), 0x0); /* disable MRC CCK CCA */
+  set(0x0a2c, (1u << 18), 0x0); /* disable MRC CCK barker */
+  set(0x0a04, 0x0f000000, 0x0); /* CCK RX path A first */
+  set(0x0808, 0xff, (path << 4) | path); /* RX path enable */
   if (_ver.rf_2t2r) {
-    _device.phy_set_bb_reg(0x1904, (1u << 16), 0x1); /* antenna weighting */
-    _device.phy_set_bb_reg(0x0800, (1u << 28), 0x1); /* htstf ant-wgt */
-    _device.phy_set_bb_reg(0x0850, (1u << 23), 0x1); /* MRC modified-ZF */
+    set(0x1904, (1u << 16), 0x1); /* antenna weighting */
+    set(0x0800, (1u << 28), 0x1); /* htstf ant-wgt */
+    set(0x0850, (1u << 23), 0x1); /* MRC modified-ZF */
   } else {
-    _device.phy_set_bb_reg(0x1904, (1u << 16), 0x0);
-    _device.phy_set_bb_reg(0x0800, (1u << 28), 0x0);
-    _device.phy_set_bb_reg(0x0850, (1u << 23), 0x0);
+    set(0x1904, (1u << 16), 0x0);
+    set(0x0800, (1u << 28), 0x0);
+    set(0x0850, (1u << 23), 0x0);
   }
 
   /* RF mode-table sync: poll RF_A 0x33 until it reads back 0x1. */
   for (int i = 0; i < 100; i++) {
-    rf_write(0, 0xef, 0x80000);
-    rf_write(0, 0x33, 0x00001);
+    rf_put(0, 0xef, 0x80000);
+    rf_put(0, 0x33, 0x00001);
     std::this_thread::sleep_for(std::chrono::microseconds(2));
     if ((rf_read(0, 0x33) & 0xfffff) == 0x00001)
       break;
   }
   /* Normal mode (no path-B-only TRX): 0xef/0x33/0x3e/0x3f then 0xef=0. */
-  rf_write(0, 0xef, 0x80000);
-  rf_write(0, 0x33, 0x00001);
-  rf_write(0, 0x3e, 0x00034);
-  rf_write(0, 0x3f, 0x4080c);
-  rf_write(0, 0xef, 0x00000);
+  rf_put(0, 0xef, 0x80000);
+  rf_put(0, 0x33, 0x00001);
+  rf_put(0, 0x3e, 0x00034);
+  rf_put(0, 0x3f, 0x4080c);
+  rf_put(0, 0xef, 0x00000);
   _logger->info("Jaguar2: trx_mode configured (path=0x{:x})", path);
 }
 
@@ -1906,14 +2070,18 @@ void HalJaguar2::do_lck() {
    * earlier version masked lc_cal to 0x00060cff — but on 5G that clears the band
    * bits (8/16), so the LC calibration ran against a 2.4G-band RF18 (mis-tuning
    * the 5G VCO) AND the recover-write left RF18 masked, overriding the correct
-   * 5G channel from set_channel_bw. The LCK-done poll may "time out" (the direct
-   * RF read returns transient status bits) but the LO does lock. */
-  uint32_t lc_cal = rf_read(0, 0x18); /* backup RF CHNLBW (full, no mask) */
+   * 5G channel from set_channel_bw. */
+  uint32_t lc_cal = rf_read(0, 0x18); /* backup RF CHNLBW, all but the trigger: */
+  lc_cal &= ~0x8000u; /* set if the RF table's own LCK still runs; written back at
+                       * the end, it would start another */
   rf_write(0, 0xc4, 0x01402);         /* disable RTK */
   rf_write(0, 0x18, lc_cal | 0x08000); /* start LCK */
+  /* It takes 199 ms (8812BU, 14 of 14, ch 1 to 161). The vendor waits 150 at most
+   * and goes on: the IQK then ran into it, and on 2.4G path A's TX IQK failed in
+   * every bring-up. */
   std::this_thread::sleep_for(std::chrono::milliseconds(100));
   bool locked = false;
-  for (int cnt = 0; cnt < 5; cnt++) {
+  for (int cnt = 0; cnt < 40; cnt++) {
     if ((rf_read(0, 0x18) & 0x8000) == 0) { locked = true; break; }
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
@@ -1924,9 +2092,11 @@ void HalJaguar2::do_lck() {
   rf_write(0, 0x0, 0x3ffff);
   if (_ver.rf_2t2r)
     rf_write(1, 0x0, 0x3ffff);
+  if (!locked)
+    _logger->warn("Jaguar2: the LCK is still running after 500 ms; the IQK may "
+                  "fail");
   _logger->info("Jaguar2: LCK {} (RF_A 0x18={:05x} 0x00={:05x})",
-                locked ? "LOCKED" : "TIMEOUT (LO not locked!)",
-                rf_read(0, 0x18), rf_read(0, 0x0));
+                locked ? "done" : "TIMEOUT", rf_read(0, 0x18), rf_read(0, 0x0));
 }
 
 /* _phy_lc_calibrate_8821c: the 8821C LCK is an RF-firmware poke sequence (no
@@ -2144,7 +2314,7 @@ void HalJaguar2::coex_switch_antenna(bool is_5g) {
     return;
   }
   /* hal8822b_wifi_only_switch_antenna(is_5g): 0xcbc[9:8] = 1 (5G) / 2 (2.4G) */
-  _device.phy_set_bb_reg(0x0cbc, 0x300, is_5g ? 0x1 : 0x2);
+  bb_update(0x0cbc, 0x300, is_5g ? 0x1 : 0x2);
 }
 
 /* ex_hal8821c_wifi_only_hw_config + hal8821c_wifi_only_switch_antenna
@@ -2701,6 +2871,28 @@ void HalJaguar2::apply_tx_power(uint8_t channel, uint8_t bw, uint8_t rfe_type,
   }
 }
 
+/* Reset the hold-type FA/CCA counters so the next window is a fresh delta
+ * (11AC phydm_reset_bb_hw_cnt path): OFDM-FA 0x9a4[17] (1->0 = reset->enable),
+ * CCK-FA 0xa2c[15] (0->1), CCA 0xb58[0] (1->0).
+ *
+ * Only the BYTE that holds each bit is written, never the dword, with its other
+ * bits as the BB table has them (the same on both chips). On an 8812BU with
+ * traffic, a register write now and then stores what the control transfer before
+ * it carried instead of the value sent, with no error. This runs every ~100 ms,
+ * so it met that: 0x9a4 took 0x990's value, which clears 0x9a4[31] (DAC clock
+ * select), and the read-modify-write kept it so: TX silent until the next init,
+ * RX going on. A byte write cannot reach that bit, and the next step puts a
+ * wrong byte right. It also puts back 0xb58[7:2], which the vendor's TXBF NDP
+ * path sets: a sounder port here has to change this write too. */
+void HalJaguar2::reset_fa_cca_counters() {
+  _device.rtw_write8(0x09a6, 0x02);
+  _device.rtw_write8(0x09a6, 0x00);
+  _device.rtw_write8(0x0a2d, 0x00);
+  _device.rtw_write8(0x0a2d, 0x80);
+  _device.rtw_write8(0x0b58, 0x09);
+  _device.rtw_write8(0x0b58, 0x08);
+}
+
 void HalJaguar2::dig_step() {
   /* Per-window false-alarm counts (accumulated since the last reset below). */
   uint32_t ofdm_fa = _device.rtw_read32(0x0f48) & 0xffff;
@@ -2719,17 +2911,10 @@ void HalJaguar2::dig_step() {
   _energy.cca_cck = cca & 0xffff;
   _energy.valid_fa = true;
 
-  /* Reset the hold-type FA/CCA counters so the next window is a fresh delta
-   * (11AC phydm_reset_bb_hw_cnt path): OFDM-FA 0x9a4[17] (1->0 = reset->enable),
-   * CCK-FA 0xa2c[15] (0->1), CCA 0xb58[0] (1->0). */
-  _device.phy_set_bb_reg(0x09a4, 1u << 17, 1);
-  _device.phy_set_bb_reg(0x09a4, 1u << 17, 0);
-  _device.phy_set_bb_reg(0x0a2c, 1u << 15, 0);
-  _device.phy_set_bb_reg(0x0a2c, 1u << 15, 1);
-  _device.phy_set_bb_reg(0x0b58, 1u << 0, 1);
-  _device.phy_set_bb_reg(0x0b58, 1u << 0, 0);
+  reset_fa_cca_counters();
 
-  uint8_t igi = static_cast<uint8_t>(_device.rtw_read8(0x0c50) & 0x7f);
+  const uint8_t gain_a = _device.rtw_read8(0x0c50);
+  uint8_t igi = gain_a & 0x7f;
   _energy.igi = igi;
   _energy.valid_igi = true;
   uint8_t ni = igi;
@@ -2743,9 +2928,11 @@ void HalJaguar2::dig_step() {
     ni = 0x1c;
   if (ni > 0x3e)
     ni = 0x3e;
-  if (ni != igi) {
-    _device.phy_set_bb_reg(0x0c50, 0x7f, ni);
-    _device.phy_set_bb_reg(0x0e50, 0x7f, ni);
+  /* One byte each, as in reset_fa_cca_counters(), and whenever a path is not on
+   * this gain: a write that went wrong is put right. Bit 7 is 0 in the table. */
+  if (gain_a != ni || (_ver.rf_2t2r && _device.rtw_read8(0x0e50) != ni)) {
+    _device.rtw_write8(0x0c50, ni);
+    _device.rtw_write8(0x0e50, ni);
   }
 }
 

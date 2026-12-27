@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "PcieDmaPlane.h"
@@ -46,7 +47,8 @@ public:
     /* 88xx plane only (the AX plane sizes its rings from the rtw89 contract:
      * 256-entry rings, 11494-byte RX buffers, 512 WD pages). */
     uint32_t rx_ring_len = 512;   /* RTK_MAX_RX_DESC_NUM */
-    uint32_t rx_buf_size = 11480; /* RTK_PCI_RX_BUF_SIZE (11478) 8-aligned */
+    uint32_t rx_buf_size = 11480; /* RTK_PCI_RX_BUF_SIZE (11478) 8-aligned; a
+                                   * multiple of 8 up to 16376 */
     uint64_t iova_base = 0x10000000; /* slab IOVA; must stay < 4 GiB */
     int rx_poll_us = 200;            /* RX hw-index poll interval */
     /* MSI-via-eventfd RX wakeups (VFIO_DEVICE_SET_IRQS) on a plane that
@@ -56,6 +58,33 @@ public:
      * a lost edge from ever stalling RX). Falls back to pure polling
      * automatically when MSI setup fails. */
     bool use_msi = true;
+    /* No vfio, for a machine without an IOMMU whose kernel also lacks vfio's own
+     * no-IOMMU mode (env: DEVOURER_PCIE_DIRECT, read by the demos). BAR2 and
+     * config space through sysfs, the slab one 2 MiB huge page below 4 GiB
+     * whose physical address the chip gets. NOTHING then confines the chip's
+     * DMA: a wrong address in a ring is a write to any memory of the machine.
+     *
+     * RTL8822CE and x86-64 only, which is what was measured; refused where
+     * there is an IOMMU; polled; needs root and no driver on the device. The
+     * page is a file on hugetlbfs that outlives the process, so a crash does
+     * not hand memory the chip still writes to someone else: whoever runs this
+     * turns bus mastering off and only then removes the file
+     * (tests/pcie_direct_run.py).
+     *
+     * What stands between a fault and other memory: the page is pinned while
+     * the process lives; bus mastering comes on at the first send, once every
+     * ring register reads back right; writes to those registers from anywhere
+     * else are dropped; the RX ring is filled to its largest possible length
+     * with addresses in the slab; and check_direct() looks at all of it again
+     * every 50 ms while the program sends or polls, and turns bus mastering off
+     * if anything is wrong (dma_fault()). The last finds a fault after it
+     * happened, it does not prevent it. Refused in a
+     * virtual machine and where memory encryption may be active. */
+    bool direct = false;
+    std::string direct_slab_file = "/dev/hugepages/devourer-dma";
+    /* the selftest's */
+    std::string direct_sysfs_root = "/sys/bus/pci/devices/";
+    std::string direct_cpuinfo = "/proc/cpuinfo";
   };
 
   /* Open the vfio-pci device at `bdf` ("0000:01:00.0"). Returns null and logs
@@ -113,7 +142,7 @@ public:
   /* The intf_pre_init slot: program the ring registers. Where the HAL calls
    * it is per generation (Jaguar2: before power-on; Kestrel: after
    * dmac_func_pre_en, before FWDL). */
-  void hci_setup() override { _dma->setup_rings(); }
+  void hci_setup() override { setup_trx_rings(); }
   /* Live DEVCTL2 LTR_EN read through the vfio config region (see ITransport).
    * False when the PCIe capability is missing or unreadable — silence is the
    * safe side. */
@@ -131,8 +160,20 @@ public:
   bool cfg_read(uint32_t off, void *buf, size_t len);
   bool cfg_write(uint32_t off, const void *buf, size_t len);
 
+  /* Direct mode: a check failed. Bus mastering was turned off, or could not
+   * be (the log says which); nothing is sent or received any more. The program
+   * should end. End the RX loop before Stop(): the chip's RX index goes back to
+   * 0 there, and the loop takes the old buffers for new ones. That raises no
+   * fault: the ring registers kept their values without power (read through 20
+   * stops of one RTL8822CE). */
+  bool dma_fault() const { return _fault.load(std::memory_order_acquire); }
+  uint64_t dma_checks() const { return _checks.load(std::memory_order_relaxed); }
+  /* Direct mode, called by the plane as it works: check_direct() when due. */
+  void direct_tick();
+  void direct_fault(const char *what);
+
   /* Program the ring registers now (= hci_setup; kept for the staged probes). */
-  void setup_trx_rings() { _dma->setup_rings(); }
+  void setup_trx_rings();
 
   /* ---- plane-facing services ---- */
   /* Raw BAR2 access at a 32-bit offset, bounds-checked against the mapping
@@ -156,6 +197,15 @@ public:
     return static_cast<T>(read_split(off, sizeof(T)));
   }
   template <typename T> void mmio_write(uint32_t off, T v) {
+    if (_cfg.direct && _dma->aims_dma(off, sizeof(T))) {
+      _logger->error("PcieTransport: direct: write to ring register 0x{:x} "
+                     "dropped", off);
+      return;
+    }
+    mmio_write_unlocked<T>(off, v);
+  }
+  /* For the plane itself: setting the rings up, and its doorbell in there. */
+  template <typename T> void mmio_write_unlocked(uint32_t off, T v) {
     if (off + sizeof(T) > _mmio_len) {
       warn_oob(off);
       return;
@@ -172,12 +222,22 @@ public:
   IPcieDmaPlane &dma_plane() { return *_dma; }
 
 private:
+  friend struct PcieDma88xxTest; /* tests/pcie_dma88xx_selftest.cpp */
   PcieTransport(Logger_t logger, Config cfg) : _logger(std::move(logger)), _cfg(cfg) {}
 
   bool open_vfio(const std::string &bdf);
+  bool open_direct(const std::string &bdf);
+  bool map_slab_direct();
   bool map_bar2();
   bool setup_config_space();
-  void enable_bus_master(); /* after init_dma: the slab must exist first */
+  bool disable_bus_master();
+  bool pin_slab();
+  /* What is wrong, or null. */
+  const char *check_slab();
+  void start_dma();
+  void fault_locked(const char *what);
+  const char *check_direct(bool running);
+  bool enable_bus_master(); /* after init_dma: the slab must exist first */
   bool select_dma_plane();
   bool init_dma();
   bool setup_msi();
@@ -208,6 +268,15 @@ private:
   uint16_t _pci_vid = 0, _pci_did = 0;
 
   int _container = -1, _group = -1, _device = -1;
+  int _bar_fd = -1, _slab_fd = -1; /* direct mode */
+  bool _direct_ours = false; /* the card is one this mode may write to */
+  int _pin_fd = -1, _pagemap_fd = -1;
+  size_t _slab_used = 0;     /* the rest of the page is a pattern */
+  std::mutex _direct_mu; /* set-up, start, check and fault, one at a time */
+  std::atomic<bool> _start_dma{false}; /* rings set up, bus mastering not on */
+  std::atomic<bool> _dma_on{false}, _fault{false};
+  std::atomic<int64_t> _next_check_ns{0};
+  std::atomic<uint64_t> _checks{0};
   int _msi_evt = -1;        /* eventfd signalled per MSI; -1 = polling mode */
   volatile uint8_t *_mmio = nullptr;
   size_t _mmio_len = 0;
@@ -215,7 +284,7 @@ private:
   uint32_t _pcie_cap = 0; /* PCI Express capability offset (0 = not found) */
   size_t _cfg_region_len = 0;
 
-  uint8_t *_slab = nullptr; /* DMA slab VA (anonymous, VFIO-pinned) */
+  uint8_t *_slab = nullptr; /* DMA slab VA (anonymous, VFIO-pinned; direct: the page) */
   size_t _slab_len = 0;
 
   /* TX submission counters (TxStats.h contract, like the USB transport). */

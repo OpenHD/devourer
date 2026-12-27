@@ -699,6 +699,15 @@ constexpr uint8_t ADDR_CAM_ENT_SHORT_SIZE = 0x20;
 /* ADDR_CAM in the MAC table SRAM (rtw89 ADDR_CAM_BASE_ADDR), read through the
  * FILTER_MODEL_ADDR / INDIR_ACCESS_ENTRY window. */
 constexpr uint32_t ADDR_CAM_MEM_BASE = 0x18850000;
+/* CMAC control table (CCTL), one entry per macid (vendor type.h
+ * CMAC_TBL_BASE_ADDR / CCTL_INFO_SIZE). Fields the ACK responder sets, at the
+ * SRAM positions measured on the 8852C: dword 5 bit 12 ALL_ACK_SUPPORT
+ * (fwcmd_intf.h FWCMD_H2C_CCTRL_ALL_ACK_SUPPORT) and dword 6 [7:0]
+ * ADDR_CAM_INDEX. */
+constexpr uint32_t CMAC_TBL_MEM_BASE = 0x18840000;
+constexpr uint8_t CCTL_INFO_SIZE = 32;
+constexpr uint32_t B_AX_CCTL_W5_ALL_ACK_SUPPORT = 1u << 12;
+constexpr uint32_t B_AX_CCTL_W6_ADDR_CAM_INDEX_MSK = 0xffu;
 constexpr uint8_t BSSID_CAM_ENT_SIZE = 0x08;
 /* mac_ax_addr_msk_sel (mac_def.h). */
 constexpr uint8_t MAC_AX_NO_MSK = 0;
@@ -1306,6 +1315,14 @@ constexpr uint8_t USB_EP_LIST[7] = {0x5, 0x6, 0x7, 0x9, 0xA, 0xB, 0xC};
 constexpr uint32_t MAC_AX_USB3 = 3;
 constexpr uint32_t MAC_AX_USB2 = 2;
 constexpr uint32_t MAC_AX_USB11 = 1;
+/* USB mode switch (u2u3_switch_8852c, mac_8852c/_usb_8852c.c; values from
+ * mac_ax/_usb.h, USB_SWITCH_DELAY as built without CONFIG_FT_SUPPORT): byte 1
+ * of PAD_CTRL2 is the switch delay, byte 2 the target mode. Writing the mode
+ * byte makes the chip drop off the bus and re-enumerate in that mode. */
+constexpr uint16_t R_AX_PAD_CTRL2 = 0x00C4;
+constexpr uint8_t USB_SWITCH_DELAY = 0xF;
+constexpr uint8_t U2SWITCHU3 = 0xB;
+constexpr uint8_t U3SWITCHU2 = 0x17;
 
 /* ---- MAC TRX init (M2a; trxcfg.c, mac_reg_ax.h) ---- */
 constexpr uint32_t TRXCFG_WAIT_CNT = 2000;

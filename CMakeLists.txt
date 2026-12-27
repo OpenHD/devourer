@@ -45,7 +45,7 @@ option(DEVOURER_KESTREL_8852C "RTL8852CU / 8832CU (Kestrel 11ax, G6)"           
 # parts (RTL8812AE/8821AE) CANNOT — pre-HalMAC silicon with the older
 # rtlwifi-style own-bit descriptor DMA, a different engine.
 # OFF by default — libusb-only builds are bit-identical.
-option(DEVOURER_PCIE          "PCIe transport via vfio-pci (Linux; RTL8821CE, RTL8822BE, RTL8822CE, RTL8852BE, RTL8852CE)"  OFF)
+option(DEVOURER_PCIE          "PCIe transport via vfio-pci, or for the RTL8822CE without an IOMMU (Linux; RTL8821CE, RTL8822BE, RTL8822CE, RTL8852BE, RTL8852CE)"  OFF)
 # MediaTek MT7612U / MT7662U — the first non-Realtek part. Compiles the
 # src/mt7612u subtree (its own C++ library with a C ABI, landed unwired in #412)
 # into libdevourer along with Mt7612uRadio, the IRadio backend WiFiDriver
@@ -216,6 +216,7 @@ add_library(devourer
     src/UsbDeviceLock.h
     src/UsbOpen.cpp
     src/UsbOpen.h
+    src/UsbReenum.h
     src/SelectedChannel.h
     src/RateDefinitions.h
     src/RxPacket.h
@@ -372,7 +373,8 @@ endif()
 if(DEVOURER_JAGUAR2_8822B)
     target_sources(devourer PRIVATE
         hal/hal8822b_fw.c hal/hal8822b_fw.h
-        hal/phydm/rtl8822b/Hal8822b_PhyTables.c hal/phydm/rtl8822b/Hal8822b_PhyTables.h)
+        hal/phydm/rtl8822b/Hal8822b_PhyTables.c hal/phydm/rtl8822b/Hal8822b_PhyTables.h
+        src/jaguar2/Jaguar2Usb3Switch.cpp src/jaguar2/Jaguar2Usb3Switch.h)
     target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_JAGUAR2_8822B=1)
 endif()
 
@@ -497,6 +499,7 @@ if(DEVOURER_JAGUAR3)
         src/jaguar3/ChipVariant.h
         src/jaguar3/RtlJaguar3Device.cpp src/jaguar3/RtlJaguar3Device.h
         src/jaguar3/HalJaguar3.cpp src/jaguar3/HalJaguar3.h
+        src/jaguar3/TxPwrPg8822c.h
         src/jaguar3/HalmacJaguar3Fw.cpp src/jaguar3/HalmacJaguar3Fw.h
         src/jaguar3/HalmacJaguar3MacInit.cpp src/jaguar3/HalmacJaguar3MacInit.h
         src/jaguar3/HalmacJaguar3Regs.h
@@ -541,6 +544,11 @@ if(DEVOURER_8733B)
     target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_8733B=1)
 endif()
 
+# What the USB 2 -> USB 3 switches of the 8822B and the 8852C share.
+if(DEVOURER_JAGUAR2_8822B OR DEVOURER_KESTREL)
+    target_sources(devourer PRIVATE src/Usb3Switch.cpp src/Usb3Switch.h)
+endif()
+
 # --- Kestrel (Wi-Fi 6 / 802.11ax: RTL8852BU / RTL8852CU) ---
 # Fourth generation, ported from the vendor "G6 phl" trees (reference/
 # rtl8852bu, reference/rtl8852cu): mac_ax MAC/FW plane, halbb PHY tables,
@@ -557,6 +565,7 @@ if(DEVOURER_KESTREL)
         src/kestrel/KestrelFw.cpp src/kestrel/KestrelFw.h
         src/kestrel/KestrelFwSched.cpp
         src/kestrel/KestrelLe.h
+        src/kestrel/KestrelUsb3Switch.cpp src/kestrel/KestrelUsb3Switch.h
         src/kestrel/RtlKestrelDevice.cpp src/kestrel/RtlKestrelDevice.h)
     target_compile_definitions(devourer PUBLIC DEVOURER_HAVE_KESTREL=1)
 endif()
@@ -685,6 +694,7 @@ if(DEVOURER_PCIE)
         examples/pcieprobe/main.cpp
     )
     target_link_libraries(pcieprobe PUBLIC devourer)
+    target_include_directories(pcieprobe PRIVATE examples/common)
 endif()
 
 # kestrel_tbtt_probe — bench probe for the AX beacon TBTT vs port-TSF semantics
@@ -1001,6 +1011,16 @@ add_executable(IgiFloorProbe
 target_include_directories(IgiFloorProbe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/common)
 target_link_libraries(IgiFloorProbe PUBLIC devourer PRIVATE PkgConfig::libusb)
 
+# Firmware channel switches (tuning.fastretune_fw) on an adapter: that they
+# arrive, after a second bring-up too, and leave the radio where the driver says.
+# Needs hardware, so a tool rather than an add_test; h2c_box is its headless half.
+add_executable(H2cReinitCheck
+    tests/h2c_reinit_check.cpp
+    examples/common/env_config.cpp
+)
+target_include_directories(H2cReinitCheck PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/examples/common)
+target_link_libraries(H2cReinitCheck PUBLIC devourer PRIVATE PkgConfig::libusb)
+
 # On-air driver for IRadio::ArmChannelBusy, through the public contract only
 # (arm + GetChannelBusy). tests/busy_window_probe.sh runs its arms and asserts
 # the separations; a spoiled window must come back INVALID with its reason,
@@ -1059,6 +1079,42 @@ add_executable(KestrelAddrCamSelftest
 target_link_libraries(KestrelAddrCamSelftest PRIVATE devourer)
 
 add_test(NAME kestrel_addr_cam COMMAND KestrelAddrCamSelftest)
+
+if(DEVOURER_KESTREL_8852C)
+    add_executable(KestrelResponderSelftest tests/kestrel_responder_selftest.cpp)
+    target_link_libraries(KestrelResponderSelftest PRIVATE devourer PkgConfig::libusb)
+    add_test(NAME kestrel_responder COMMAND KestrelResponderSelftest)
+endif()
+
+# Headless guard for the transfer status of the Kestrel indirect SRAM read
+# (src/kestrel/KestrelIndirectRead.h): one failed read never passes as data.
+add_executable(KestrelIndirectReadSelftest
+    tests/kestrel_indirect_read_selftest.cpp
+)
+target_link_libraries(KestrelIndirectReadSelftest PRIVATE devourer)
+add_test(NAME kestrel_indirect_read COMMAND KestrelIndirectReadSelftest)
+
+# Headless guard for the rule that finds a USB device again after it
+# re-enumerated at another port (src/UsbReenum.h, used by the USB 3 switches,
+# src/Usb3Switch.h): a second identical adapter, missing port paths, the old path.
+add_executable(UsbReenumSelftest
+    tests/usb_reenum_selftest.cpp
+)
+target_link_libraries(UsbReenumSelftest PRIVATE devourer)
+
+add_test(NAME usb_reenum COMMAND UsbReenumSelftest)
+
+# Headless guard for the USB 2 -> USB 3 switches themselves (src/Usb3Switch.h, the
+# 8822B's and the 8852C's), on a simulated bus: the test has its own libusb_*
+# functions, which the static library then uses. Not on Windows, where the library
+# calls the libusb DLL's.
+if(DEVOURER_JAGUAR2_8822B OR DEVOURER_KESTREL)
+    if(NOT WIN32)
+        add_executable(Usb3SwitchSelftest tests/usb3_switch_selftest.cpp)
+        target_link_libraries(Usb3SwitchSelftest PRIVATE devourer PkgConfig::libusb)
+        add_test(NAME usb3_switch COMMAND Usb3SwitchSelftest)
+    endif()
+endif()
 
 # Headless guard for the radio contract: a radio implementing only IRadio's
 # pure-virtual core must compile without any Realtek type, its not-ported
@@ -1420,6 +1476,40 @@ target_link_libraries(AckResponderSelftest PRIVATE devourer PkgConfig::libusb)
 
 add_test(NAME ack_responder_recipe COMMAND AckResponderSelftest)
 
+# Headless guard for what Jaguar2 writes again and again on its own (DIG's
+# counter reset and gain, the 8822B thermal tracker): a register write that
+# stores something else must not reach the bits outside the bytes meant
+# (0x9a4[31], the DAC clock select: TX dies, RX goes on), and later passes must
+# put those right.
+if(DEVOURER_JAGUAR2_8822B)
+    # The 8822B's bring-up: no IQK while the LCK before it still runs.
+    add_executable(Jaguar2LckWaitSelftest tests/jaguar2_lck_wait_selftest.cpp)
+    target_link_libraries(Jaguar2LckWaitSelftest PRIVATE devourer PkgConfig::libusb)
+    add_test(NAME jaguar2_lck_wait COMMAND Jaguar2LckWaitSelftest)
+    add_executable(Jaguar2PeriodicWritesSelftest tests/jaguar2_periodic_writes_selftest.cpp)
+    target_link_libraries(Jaguar2PeriodicWritesSelftest PRIVATE devourer PkgConfig::libusb)
+    add_test(NAME jaguar2_periodic_writes COMMAND Jaguar2PeriodicWritesSelftest)
+    # The 8822B's IQK on a band change: when it runs, and that a failed read or a
+    # wrong write during it never leaves the chip set up for calibrating.
+    add_executable(Jaguar2BandChangeIqkSelftest tests/jaguar2_band_change_iqk_selftest.cpp)
+    target_link_libraries(Jaguar2BandChangeIqkSelftest PRIVATE devourer PkgConfig::libusb)
+    add_test(NAME jaguar2_band_change_iqk COMMAND Jaguar2BandChangeIqkSelftest)
+endif()
+
+# A Jaguar2 device brought up again while live, after an Init that threw, or under
+# a running RX loop (refused), on a fake transport that takes the firmware: no
+# thread is started over a running one. Built but not run on Windows: a Jaguar2
+# bring-up sleeps over 3000 times, half a minute there, and this does six.
+if(DEVOURER_JAGUAR2_8822B)
+    add_executable(Jaguar2ReinitSelftest tests/jaguar2_reinit_selftest.cpp)
+    target_link_libraries(Jaguar2ReinitSelftest PRIVATE devourer PkgConfig::libusb)
+    target_include_directories(Jaguar2ReinitSelftest PRIVATE src)
+    if(NOT WIN32)
+        add_test(NAME jaguar2_reinit COMMAND Jaguar2ReinitSelftest)
+        set_tests_properties(jaguar2_reinit PROPERTIES TIMEOUT 120)
+    endif()
+endif()
+
 # Headless guard for the Realtek station arm (src/StationArm.h over the
 # AckResponder.h station recipe) - the Jaguar1/2/3 half of
 # IRadio::SetStationIdentity: the exact registers armed and restored, every
@@ -1714,6 +1804,12 @@ target_link_libraries(TxPowerQuantSelftest PRIVATE devourer)
 
 add_test(NAME txpower_quant_math COMMAND TxPowerQuantSelftest)
 
+# RTL8822C: the arithmetic of the 5 GHz TXAGC reference from the efuse's power
+# table.
+add_executable(TxPwrPg8822cSelftest tests/txpwr_pg_8822c_selftest.cpp)
+target_include_directories(TxPwrPg8822cSelftest PRIVATE src)
+add_test(NAME txpwr_pg_8822c COMMAND TxPwrPg8822cSelftest)
+
 # Headless guard for the per-rate TX-power diff packing (src/TxPower.h) — the
 # pack_rate_diff_word helper used to format 0x3a00-table entries, so a packing
 # regression fails `ctest` instead of only surfacing as wrong per-rate TXAGC.
@@ -1972,6 +2068,16 @@ if(DEVOURER_JAGUAR3 OR DEVOURER_JAGUAR2_8822B OR DEVOURER_JAGUAR2_8821C)
     add_test(NAME rx_physt_bit COMMAND RxPhystSelftest)
 endif()
 
+# Headless guard for the Jaguar1 CCK receive power: the vendor AGC-report table
+# and the parser taking the CCK branch by RX rate (the per-path gain bytes the
+# OFDM path reads are not written for a CCK frame).
+if(DEVOURER_JAGUAR1)
+    add_executable(Jaguar1CckRssiSelftest tests/jaguar1_cck_rssi_selftest.cpp)
+    target_link_libraries(Jaguar1CckRssiSelftest PRIVATE devourer)
+    target_include_directories(Jaguar1CckRssiSelftest PRIVATE src)
+    add_test(NAME jaguar1_cck_rssi COMMAND Jaguar1CckRssiSelftest)
+endif()
+
 # Headless guard for the USB TX-aggregation URB packing (src/TxAggPlan.h) —
 # block alignment, the never-a-bulk-multiple boundary shim, the OQT
 # descs-per-bulk guard, the frame/byte caps — plus the HalMAC descriptor agg
@@ -1995,6 +2101,43 @@ target_link_libraries(TxQueueSelftest PRIVATE devourer)
 target_include_directories(TxQueueSelftest PRIVATE src)
 add_test(NAME txqueue_map COMMAND TxQueueSelftest)
 
+# The same routing at its call sites: a headless Jaguar3 device on a fake
+# transport, over USB with too few endpoints and over PCIe. Also the order of
+# Stop() on PCIe.
+if(DEVOURER_JAGUAR3_8822C)
+    add_executable(Jaguar3TxQueueSelftest tests/jaguar3_tx_queue_selftest.cpp)
+    target_link_libraries(Jaguar3TxQueueSelftest PRIVATE devourer PkgConfig::libusb)
+    target_include_directories(Jaguar3TxQueueSelftest PRIVATE src)
+    add_test(NAME jaguar3_tx_queue COMMAND Jaguar3TxQueueSelftest)
+
+    # RTL8822C: that device's TX-power references, from an efuse on the fake
+    # transport to the registers, across channel changes and the power knobs.
+    add_executable(Jaguar3TxPower8822cSelftest tests/jaguar3_txpower_8822c_selftest.cpp)
+    target_link_libraries(Jaguar3TxPower8822cSelftest PRIVATE devourer PkgConfig::libusb)
+    target_include_directories(Jaguar3TxPower8822cSelftest PRIVATE src)
+    add_test(NAME jaguar3_txpower_8822c COMMAND Jaguar3TxPower8822cSelftest)
+endif()
+
+# The H2C mailboxes of both generations on a fake transport: a box the firmware
+# has not read is not written over, and a hop that cannot send says so.
+if(DEVOURER_JAGUAR3_8822C AND DEVOURER_JAGUAR2_8822B)
+    add_executable(H2cBoxSelftest tests/h2c_box_selftest.cpp)
+    target_link_libraries(H2cBoxSelftest PRIVATE devourer PkgConfig::libusb)
+    target_include_directories(H2cBoxSelftest PRIVATE src)
+    add_test(NAME h2c_box COMMAND H2cBoxSelftest)
+endif()
+
+# The 88xx PCIe rings on a register file in memory whose chip index the test
+# moves: what a send reports, that a queued frame is not written over, and what
+# rx_peek, rx_release and rx_loop hand out and give back.
+if(DEVOURER_PCIE AND (DEVOURER_JAGUAR2_8821C OR DEVOURER_JAGUAR2_8822B OR
+                      DEVOURER_JAGUAR3_8822C))
+    add_executable(PcieDma88xxSelftest tests/pcie_dma88xx_selftest.cpp)
+    target_link_libraries(PcieDma88xxSelftest PRIVATE devourer)
+    target_include_directories(PcieDma88xxSelftest PRIVATE src)
+    add_test(NAME pcie_dma88xx COMMAND PcieDma88xxSelftest)
+endif()
+
 # Headless guard for the monitor RX filter knobs (src/RxFilter.h): the RCR
 # and RXFLTMAP1 values drop_ctrl / own_addr_only produce, and that the
 # defaults leave both as the monitor setups always wrote them.
@@ -2009,6 +2152,22 @@ add_executable(AcTxQueueSelftest tests/ac_tx_queue_selftest.cpp)
 target_link_libraries(AcTxQueueSelftest PRIVATE devourer PkgConfig::libusb)
 target_include_directories(AcTxQueueSelftest PRIVATE src)
 add_test(NAME ac_tx_queue COMMAND AcTxQueueSelftest)
+
+# Headless guard for what PcieTransport's direct mode (no IOMMU) must refuse.
+if(DEVOURER_PCIE AND DEVOURER_JAGUAR3_8822C)
+    add_executable(PcieDirectSelftest tests/pcie_direct_selftest.cpp)
+    target_link_libraries(PcieDirectSelftest PRIVATE devourer)
+    target_include_directories(PcieDirectSelftest PRIVATE src)
+    add_test(NAME pcie_direct COMMAND PcieDirectSelftest)
+endif()
+# The registers tests/pcie_direct_run.py switches the card off with are copies
+# of the C++ ones: fails when one side changes alone.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME pcie_direct_tables
+        COMMAND ${Python3_EXECUTABLE} -B
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests/pcie_direct_tables.py)
+endif()
 
 # Headless guard for the beamforming-report decoder (src/BfReportDecode.h) — the
 # LSB-first Givens-angle unpacking + per-tone variance behind sense. It

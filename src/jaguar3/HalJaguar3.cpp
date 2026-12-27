@@ -1,4 +1,5 @@
 #include "HalJaguar3.h"
+#include "TxPwrPg8822c.h"
 #include "RxFilter.h"
 #include "InitTimer.h"
 #include <cstdlib>
@@ -115,7 +116,7 @@ void HalJaguar3::rtw_hal_init(SelectedChannel channel) {
   timer.stage("power_on");
   read_chip_version();        /* needs MAC alive; supplies cut for system_cfg */
   timer.stage("chip_version");
-  cache_efuse_8822e();        /* one-shot OTP decode while access is reliable */
+  cache_efuse();              /* one-shot OTP decode while access is reliable */
   timer.stage("efuse_cache");
   if (_variant == ChipVariant::C8822E && _efuse_cache_valid)
     /* Efuse thermal baseline (0xd0/0xd1) + channel for pwr_track thermal tracking. */
@@ -143,6 +144,8 @@ void HalJaguar3::rtw_hal_init(SelectedChannel channel) {
   if (!_fw.download_default_firmware()) {
     throw std::runtime_error("Jaguar3: firmware download failed");
   }
+  _h2c_box = 0; /* the firmware starts again at box 0 */
+  _h2c_unsure = false;
   _logger->info("Jaguar3: firmware booted (structured)");
   timer.stage("dlfw");
 
@@ -485,6 +488,26 @@ void HalJaguar3::txbf_rfmode_sounder() {
   _logger->info("Jaguar3: txbf rf-mode (beamformer sounding RF/BB) applied");
 }
 
+/* PCIe: let the RX DMA finish what it is writing and hold it there. Clearing CR
+ * with a write under way made an RTL8822CE send a malformed TLP, and the port
+ * above it, an AMD one with DPC, took the link down. The two steps, with up to
+ * 100 polls, are the vendor's rtw_hal_pause_rx_dma (reference/rtl88x2cu,
+ * hal/hal_com.c: RW_RELEASE_EN, RXDMA_IDLE) and rtw88's rtw_wow_rx_dma_stop.
+ * The next bring-up's power cycle clears it (read back). */
+void HalJaguar3::pause_rx_dma() {
+  constexpr uint16_t kRxPktNum = 0x0284;
+  constexpr uint32_t kRwRelease = 1u << 18, kRxDmaIdle = 1u << 17;
+  _device.rtw_write32(0x0608, 0x00000000); /* RCR: no more frames */
+  _device.rtw_write32(kRxPktNum,
+                      _device.rtw_read32(kRxPktNum) | kRwRelease);
+  for (int i = 0; i < 100; i++) {
+    if (_device.rtw_read32(kRxPktNum) & kRxDmaIdle)
+      return;
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+  }
+  _logger->warn("Jaguar3: RX DMA not idle after 100 polls, stopping it anyway");
+}
+
 /* Clean de-init — the counterpart to rtw_hal_init, run on shutdown. The kernel
  * rtw88 driver does this on unbind and the adapter always re-enumerates cleanly
  * afterwards; devourer skipping it is what left the chip hung (RX DMA running,
@@ -493,6 +516,8 @@ void HalJaguar3::txbf_rfmode_sounder() {
  * power sequence. Best-effort: any write may fail if the chip is already gone. */
 void HalJaguar3::rtw_hal_deinit() {
   _logger->info("Jaguar3: clean de-init (stop TRX + card-disable)");
+  if (!_device.is_usb())
+    pause_rx_dma();
   _device.rtw_write16(0x0100, 0x0000);   /* CR: clear MACRXEN/MACTXEN — halt TRX */
   _device.rtw_write32(0x0608, 0x00000000); /* RCR: drop all RX (stop FIFO fill) */
   power_off();                            /* card-disable PWR_SEQ → re-enumerable */
@@ -667,7 +692,7 @@ void HalJaguar3::config_pa_bias_8822e() {
 
 bool HalJaguar3::probe_efuse_map(uint8_t *map, size_t len) {
   /* 8822E OTP reads are not reliable after TX/coex bring-up (by design — see
-   * cache_efuse_8822e); probing there would flag healthy units. 8822C only. */
+   * cache_efuse); probing there would flag healthy units. 8822C only. */
   if (_variant != ChipVariant::C8822C)
     return false;
   if (map == nullptr || len != sizeof(_efuse_cache))
@@ -806,9 +831,7 @@ bool HalJaguar3::mac_programmed(const uint8_t m[6]) {
   return !all_ff && !all_zero;
 }
 
-void HalJaguar3::cache_efuse_8822e() {
-  if (_variant != ChipVariant::C8822E)
-    return;
+void HalJaguar3::cache_efuse() {
   /* One walk, decoded far enough to reach the MAC, then split: the low 0x100
    * is the existing cache, and the 6 bytes at 0x157 are the per-unit identity.
    * Done here rather than on demand because the 8822E OTP is not reliably
@@ -820,10 +843,10 @@ void HalJaguar3::cache_efuse_8822e() {
   _efuse_cache_valid = true;
   std::memcpy(_perm_mac, map + mac_logical_off(), sizeof(_perm_mac));
   _perm_mac_valid = mac_programmed(_perm_mac);
-  _logger->info("Jaguar3(8822e): efuse decoded (0x22={:x} 0x4c={:x} 0xca={:x})",
+  _logger->info("Jaguar3: efuse decoded (0x22={:x} 0x4c={:x} 0xca={:x})",
                 _efuse_cache[0x22], _efuse_cache[0x4c], _efuse_cache[0xca]);
   if (_perm_mac_valid)
-    _logger->info("Jaguar3(8822e): efuse MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+    _logger->info("Jaguar3: efuse MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
                   _perm_mac[0], _perm_mac[1], _perm_mac[2], _perm_mac[3],
                   _perm_mac[4], _perm_mac[5]);
 }
@@ -861,17 +884,6 @@ uint8_t HalJaguar3::read_efuse_rfe_type() {
   return (rfe == 0xFF) ? 0 : rfe;
 }
 
-/* 5G channel -> efuse channel-group index (0..13), port of rtw_get_ch_group's 5G
- * branch (hal_com_phycfg.c). The efuse stores one BW40 base index per group. */
-static int chnl_group_5g(uint8_t ch) {
-  static const uint8_t hi[14] = {42, 48, 58, 64, 106, 114, 122, 130,
-                                 138, 144, 155, 161, 171, 177};
-  for (int g = 0; g < 14; ++g)
-    if (ch <= hi[g])
-      return g;
-  return 13;
-}
-
 /* Read the efuse-calibrated 5 GHz BW40 base TXAGC index for `channel` on the two
  * RF paths (logical map: path A 5G section @0x22, path B @0x4C, indexed by
  * channel group). Returns the per-path base bytes; 0xFF means unprogrammed. This
@@ -906,6 +918,17 @@ void HalJaguar3::read_efuse_txpwr_base_8822e(uint8_t channel, uint8_t &base_a,
   if (base_b != 0xFF) base_b = static_cast<uint8_t>(base_b + s4(map[k5gB + 14]));
   _logger->info("Jaguar3(8822e): efuse 5G ch{} grp{} ref A=0x{:x} B=0x{:x}",
                 channel, g, base_a, base_b);
+}
+
+void HalJaguar3::read_efuse_txpwr_ref_8822c(uint8_t channel, uint8_t &ref_a,
+                                            uint8_t &ref_b) const {
+  ref_a = ref_b = kTxPwrUnprogrammed;
+  if (_variant != ChipVariant::C8822C || !_efuse_cache_valid)
+    return;
+  ref_a = pg_ref_5g_8822c(_efuse_cache, kPg5gA, channel);
+  ref_b = pg_ref_5g_8822c(_efuse_cache, kPg5gB, channel);
+  _logger->info("Jaguar3(8822c): efuse ch{} ref A=0x{:x} B=0x{:x}", channel,
+                ref_a, ref_b);
 }
 
 namespace {
@@ -1185,37 +1208,79 @@ void HalJaguar3::init_rfk() {
 
 /* Port of rtw_fw_send_h2c_command: 4 HMEBOX mailboxes (msg at 0x1d0+box*4,
  * msg_ext at 0x1f0+box*4), round-robin. Poll REG_HMETFR (0x1cc) until the box's
- * bit clears (box consumed), then write msg_ext first, then msg. */
-void HalJaguar3::send_h2c_raw(uint32_t msg, uint32_t msg_ext) {
+ * bit clears (box consumed), then write msg_ext first, then msg. A box still
+ * unread after that is left alone and the command dropped, as rtw88 and the vendor
+ * driver do: the firmware reads the boxes in turn, and one written over puts it
+ * out of step with this counter for the rest of the session. */
+bool HalJaguar3::send_h2c_raw(uint32_t msg, uint32_t msg_ext, H2cWait wait) {
   uint8_t box = _h2c_box & 0x3;
   uint16_t box_reg = static_cast<uint16_t>(0x1d0 + box * 4);
   uint16_t box_ex_reg = static_cast<uint16_t>(0x1f0 + box * 4);
-  for (int i = 0; i < 30; ++i) { /* ~3 ms, mirrors the kernel's 100us*30 poll */
-    if (((_device.rtw_read<uint8_t>(0x1cc) >> box) & 0x1) == 0)
-      break;
-    std::this_thread::sleep_for(std::chrono::microseconds(100));
+  if (_h2c_unsure && (msg & 0xff) == 0x1d)
+    return false;
+  using clock = std::chrono::steady_clock;
+  const auto by =
+      clock::now() + std::chrono::milliseconds(wait == H2cWait::Hop ? 3 : 100);
+  for (bool last = false; (_device.rtw_read<uint8_t>(0x1cc) >> box) & 0x1;) {
+    if (last) {
+      _logger->warn("Jaguar3: H2C 0x{:02x} dropped, the firmware has not read "
+                    "box {} yet", msg & 0xff, box);
+      return false;
+    }
+    std::this_thread::sleep_for(
+        std::chrono::microseconds(wait == H2cWait::Hop ? 100 : 1000));
+    last = clock::now() >= by; /* one more look, however long the sleep took */
   }
-  _device.rtw_write<uint32_t>(box_ex_reg, msg_ext);
-  _device.rtw_write<uint32_t>(box_reg, msg);
+  if (!_device.rtw_write<uint32_t>(box_ex_reg, msg_ext))
+    return false;
+  if (!_device.rtw_write<uint32_t>(box_reg, msg)) {
+    /* Did it arrive? See Jaguar2's send_h2c_raw. The other commands go on: the
+     * coex tick repeats the same three, so one that is read late does no harm. */
+    bool unread = false, same = true;
+    try {
+      unread = (_device.rtw_read<uint8_t>(0x1cc) >> box) & 0x1;
+      same = unread || _device.rtw_read<uint32_t>(box_reg) == msg;
+    } catch (const std::exception &) {
+    }
+    if (!same)
+      return false;
+    if (!unread) {
+      _h2c_unsure = true;
+      _h2c_box = static_cast<uint8_t>((_h2c_box + 1) & 0x3);
+      throw std::runtime_error("the write of an H2C failed, it may have arrived");
+    }
+  }
   _h2c_box = static_cast<uint8_t>((_h2c_box + 1) & 0x3);
+  return true;
 }
 
-void HalJaguar3::fw_update_wl_phy_info() {
+bool HalJaguar3::wait_h2c_read() {
+  const auto by =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+  while (_device.rtw_read<uint8_t>(0x1cc) & 0x0f) {
+    if (std::chrono::steady_clock::now() > by)
+      return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
+
+bool HalJaguar3::fw_update_wl_phy_info() {
   /* H2C_CMD_WL_PHY_INFO (0x58). word0 = id[7:0] | tx_tp[17:8] | rx_tp[27:18];
    * word1 = tx_rate[7:0] | rx_rate[15:8] | rx_evm[23:16]. A non-zero tx_tp tells
    * the firmware WLAN is actively transmitting so it keeps the RF powered. */
   const uint32_t tx_tp = 100; /* Mbps — signal "WL busy" */
   uint32_t msg = 0x58u | ((tx_tp & 0x3ffu) << 8);
-  send_h2c_raw(msg, 0);
+  return send_h2c_raw(msg, 0);
 }
 
-void HalJaguar3::fw_set_pwr_mode_active() {
+bool HalJaguar3::fw_set_pwr_mode_active() {
   /* word0: id[7:0]=0x20, mode[14:8]=0, rlbm[19:16]=0, smart_ps[23:20]=0,
    *        awake_interval[31:24]=1.
    * word1: port_id[7:5]=0, pwr_state[15:8]=RTW_ALL_ON(0xc). */
   uint32_t msg = 0x20u | (1u << 24);
   uint32_t ext = (0xcu << 8);
-  send_h2c_raw(msg, ext);
+  return send_h2c_raw(msg, ext);
 }
 
 } /* namespace jaguar3 */

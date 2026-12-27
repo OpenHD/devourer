@@ -36,7 +36,10 @@ Jaguar1 (shared `PhyTableLoader`).
   8821CE-only (rtw88), left on for the 8822BE.
   Teardown on PCIe runs `pcie_quiesce` (`Stop()` and the destructor) —
   the card-disable sequence is what stops the RX DMA engine; the why is at
-  the function. The 8822B's interface-PHY MDIO rows are cut-C-gated and run
+  the function. On USB only the destructor powers the chip down
+  (`usb_power_down`, off with `tuning.teardown_power_down`); `Stop()`
+  leaves it up. Both share `power_down_locked`, and run after the
+  station clear. The 8822B's interface-PHY MDIO rows are cut-C-gated and run
   before the first power-on (the cut reads on the unpowered MAC).
   Measured 8822BE (one HP `103c:831b` module, cut D, j6412-1) vs an
   RTL8852CE on the same host over PCIe as the witness, 6M, 10,000
@@ -51,6 +54,23 @@ Jaguar1 (shared `PhyTableLoader`).
   or module figure as much as a chip one, unmeasured beyond this pair — and
   the 8821CE was not re-run after the teardown change (its host was off the
   network).
+- **The LCK takes 199 ms** (RF18 bit 15 reads 1 until then; one 8812BU, 14 of 14,
+  ch 1 to 161), and the vendor waits 150 at most. `do_lck` waits for its end: the
+  IQK used to start during it, and brought up on 2.4G the TX IQK of path A then
+  failed (`TXK retry A/B=3/0` in the IQK's log line, `0xc94[0]` 0) in 19 of 19
+  bring-ups, with the wait in 0 of 35. On 5G it passed either way (18 and 25).
+  EVM of path A, raw (half dB a step), medians of 3 runs, before / with the wait:
+  TX of MCS7 heard by an 8812CU, brought up and sent on ch 1 -53..-54 / -68..-69;
+  sent on 161 after a ch-1 bring-up -54..-57 / -63..-64; brought up on 161
+  -65..-66 / -60..-66 (no gain; three runs do not exclude a small loss). RX of an
+  AP's beacons on 36: after a ch-1 bring-up -51..-55 (6) / -57..-60 (15), brought
+  up on 36 (9 each) -58..-63 / -60..-63, median -61 both. A second 8812BU of the
+  same model, same host: the IQK failed in 10 of 10 ch-1 bring-ups, with the wait in
+  0 of 14; RX on 36 after them -48..-58 / -55..-60 (4 each). Not every model or host
+  shows the failed IQK: a third 8812BU (TP-Link T3U) logged `LCK TIMEOUT` without
+  the wait in 12 of 12 bring-ups, and `TXK retry A/B=0/0` in 6 of 6 on ch 1.
+  The EVM figures after a ch-1 bring-up in the band-change bullet below are from
+  before this, so most of their loss is this failed IQK, not the other band's. `tests/jaguar2_lck_wait_selftest.cpp`.
 - **5/10 MHz narrowband on both variants**: a baseband ADC/DAC re-clock
   packed into BB `0x8ac`; the RF stays in 20 MHz mode; applied as an
   end-of-bring-up retune. The 8822B RF synth only reliably re-latches on a
@@ -60,7 +80,7 @@ Jaguar1 (shared `PhyTableLoader`).
   applied, even with new BW bits; see the RF18 edge in `set_channel_bw`,
   `docs/narrowband.md` and `tests/width_relatch_rxcheck.cpp`.
   `set_channel_bw` also clears RF18 bit 15 (the LCK trigger) from its read:
-  after `do_lck` the read can still show it, and writing it back kicks a
+  during an LCK (a `do_lck` that timed out) the read shows it, and writing it back kicks a
   stray LC calibration; `fast_retune` clears it from its compose cache for
   the same reason. `fast_set_bandwidth` edges RF18 in both directions, and
   its cached RF18 / centre channel follow a software `fast_retune` hop (a
@@ -90,16 +110,64 @@ Jaguar1 (shared `PhyTableLoader`).
   69.3-69.7 / 44.9-45.2 vs 69.5-69.7 / 44.9-45.2. The firmware cross-band
   hop (`fastretune_fw=2`) left the switch on the old band too (36 -> 1:
   RSSI 61.8); `fast_retune` re-applies it after the H2C (75.1-75.3).
-  Against it: the IQK is the bring-up band's. On 36 after a ch-1 bring-up
-  the strong AP's beacon EVM (raw phy-status byte) reads -54.9..-56.0
-  against -58.2..-58.6 for a ch-36 bring-up (sw and fw paths alike), SNR A
-  median 52.3 (50.4-63.8) against 60.2 (56.0-62.8), while same-band
-  retunes (44 -> 36, 149 -> 36) read EVM -58.3..-58.9. Re-running
-  `iqk_trigger` + `config_trx_mode` on the band change in `SetMonitorChannel`
-  (~44 ms) gave EVM -58.5..-58.8 and SNR A 58-65, but with RX running it left RX deaf (0 frames
-  in 8 s) in 4 of 7 changes into 2.4 GHz (0 of 5 without it; 0 of 7 into
-  5 GHz), so it is not done. LCK: the CFO tail matched the bring-up's (37.0)
-  in every case. The 8821C half is unmeasured.
+  **The 8822B's IQK runs again on a band change in `SetMonitorChannel`,
+  followed by a second tune** (`tune_locked`). With the bring-up band's IQK, the
+  strong AP's beacon EVM on 36 (raw phy-status byte, half dB a step) read
+  -54.9..-56.0 after a ch-1 bring-up, against -58.2..-58.6 after a ch-36 one on
+  one 8812BU, and -55.6..-56.0 against -62.2..-64.1 on another day and AP: 1 to
+  4 dB, most of it from before the LCK wait (above). The IQK alone leaves RX deaf (4 of 7 changes into 2.4G, first seen for
+  #612): with a ch-36 bring-up in every change to ch 1 (10 of 10), with a ch-1
+  bring-up in none (0 of 9). In the deaf state RF_A `0xb2` on ch 1 reads
+  0x224db-de, close to the 0x224ea-ed it has on ch 36, against 0x2245f-62 when RX
+  works, and RF_A `0xc8` ends in 4 instead of 2. So the synthesizer looks to be
+  still near the old channel (inferred, no LO measurement). Leaving out the IQK's
+  last RF `0xb8` writes does not help; a second `set_channel_bw` does, and so
+  does `do_lck` (0 of 2, over 100 ms more). As it is now: 0 of 31 changes into
+  2.4G deaf, 19 of them after a 5G bring-up (36, 149); EVM on 36 -60.4..-64.2
+  after a change, -61.9..-64.0 after the bring-ups there. One 8812BU (cut 3,
+  USB 3), beacons.
+  - **The cost is register transfers, so it depends on the link and the host:**
+    about 1200 a band change instead of 190 (counted in the self-test). One 8812BU
+    on one host, medians: 67-69 ms instead of 7 at USB 3, 496-518 instead of 77 at
+    USB 2. Another 8812BU on a slower host: 640-830 ms instead of 116-155 at
+    USB 3, 485-770 instead of 81-125 at USB 2. A caller that changes band often sets
+    `tuning.skip_band_iqk` (`DEVOURER_SKIP_BAND_IQK=1`): the bring-up runs its IQK,
+    changes cost what they did and keep that band's IQK, for 1-2 dB of TX EVM on
+    ch 1 after a 5G bring-up (less certain on 5G). `tuning.skip_iqk` drops the
+    bring-up's as well. `FastRetune` runs none, except after a broken-off one
+    (below); the next `SetMonitorChannel` runs it if its channel is in another band
+    than the last IQK's, even if that channel is tuned already.
+  - The IQK and `config_trx_mode` read their writes back in the bring-up too: about
+    12 ms more at USB 3, 0.1 s at USB 2 (of 3.3 s).
+  - With the LCK wait above in both, one 8812BU, four ch-1 bring-ups each in turn:
+    EVM on 36 -59..-60 without the IQK on the change, -60..-64 with it; a second one
+    -55..-60 and -60..-61.
+  - A failed register read breaks an IQK off with TX paused and CCA off. The IQK
+    then undoes itself and runs once more; if that fails too the change throws,
+    after its second tune, and whichever tune comes next (`FastRetune` and
+    `FastSetBandwidth` too) is a full one that calibrates first. Its settings are
+    read back like a channel change's.
+    `tests/jaguar2_band_change_iqk_selftest.cpp` puts a fault at every transfer.
+  - Into 5 / 10 MHz the IQK runs on the 20 MHz clock and the narrow width comes
+    last, as in `bring_up`.
+  - Not during a CW tone, continuous TX or with a hardware beacon armed: it
+    pauses TX and toggles `0x550[3]`, which stops the beacon. Then the old band's
+    IQK stays, with a log line, until a `SetMonitorChannel` without them.
+  - TX, heard by an 8812CU (EVM raw, flat TXAGC index 16, 100 frames a rate and
+    run): on 161 after a ch-1 bring-up MCS7 -57.8..-59.5, as after a ch-161 one
+    (-58.7..-59.8), against -52.4..-52.7 with the ch-1 IQK; 6M and MCS4 likewise.
+    On 1 after a ch-161 bring-up -71.4 (mean, all three rates) against -67.7. As
+    many frames arrived as with the old IQK (ch 1 was busy: 82-271 of 300).
+  - Not measured: how good 40 / 80 MHz are (both receive), a 5 / 10 MHz peer
+    (20 MHz RX is fine after a return from either), RX of 2.4G OFDM (the APs'
+    beacons there are CCK, without EVM), the TX EVM on a second unit (the T3U was
+    not deaf after a change either way, and as many of its frames arrived as
+    before), the PCIe 8822BE, which takes this path too.
+  - Not covered: a band change through `FastRetune` (software fallback and
+    firmware hop) keeps the old band's IQK until the next `SetMonitorChannel`,
+    and the 8821C always.
+
+  LCK: the CFO tail matched the bring-up's (37.0) in every case.
 - **8822B: the CCK block follows the band only through the 5/10 MHz branch.**
   `set_channel_bw` writes the CCK trio (`0x808[28]`, `0x454[7]`, `0xa80[18]`)
   and the CCA mask (`0x814[15:10]`) in its narrowband branch only, so a 5G
@@ -152,11 +220,12 @@ Jaguar1 (shared `PhyTableLoader`).
   invalidates these write-on-change caches, same-band hops included. The
   firmware also writes its own `0x838` CCA word during the switch (on ch52
   at 20 MHz `0x86666341`, where the vendor driver and the full path land
-  `0x86666351`), so the fw hop re-applies the DFS nibble 1 ms after the
-  H2C: written straight after it the host's word loses to the firmware's,
-  at 1 ms it holds (8822BU, 36 -> 52, 3/3 at 1, 2 and 3 ms; `0x82c` /
-  `0x830` the firmware leaves alone). Host-side cost only, dead air is
-  the firmware's. The 8821C is untested.
+  `0x86666351`), so the fw hop re-applies the DFS nibble, on a DFS channel
+  1 ms after the firmware has read the H2C: its own word follows the read by
+  about 0.2 ms, and the read the submit by 1 to 11 ms (8822BU, 36 <-> 52; a
+  fixed 1 ms after the submit lost 12 of 12). `0x82c` / `0x830` the firmware
+  leaves alone. Host-side cost only, dead air is the firmware's. The 8821C is
+  untested.
 - **Firmware channel switch** (H2C 0x1D `SINGLE_CHANNELSWITCH_V2`,
   `fw_channel_switch` + the `fastretune_fw` knob; both Jaguar2 dies — the
   path is variant-generic, 8822B on-air-validated, 8821C code-covered
@@ -164,9 +233,12 @@ Jaguar1 (shared `PhyTableLoader`).
   retune in ~1–2 ms and reports C2H `CUR_CHANNEL`. Never poll RF18 *during*
   the switch — the PI reads contend with the firmware's RF-bus writes and
   triple the on-air dark time; confirm the previous switch at the next hop
-  instead (`fw_switch_confirm`). Classic 8-byte H2Cs ride the HMEBOX
+  instead (`fw_switch_confirm`), and do not retune over one that is only late
+  (109 ms for the second of a session on an 8812BU): it lands on top. Classic
+  8-byte H2Cs ride the HMEBOX
   mailboxes (0x1d0/0x1f0 + 0x1cc busy bits), distinct from MacInit's 32-byte
-  h2c-pkt queue.
+  h2c-pkt queue. A failed mailbox write that may have arrived ends the fw
+  switches until the next bring-up. Hardware check: `H2cReinitCheck`.
 - **The whole MAC must be enabled before the LLT init** (`MAC_TRX_ENABLE =
   0xFF`, halmac's value for both 8822B and 8821C; this port had the DMA-only
   `0x0F`). The same defect and fix as Jaguar3 (`src/jaguar3/CLAUDE.md`, where
@@ -177,6 +249,28 @@ Jaguar1 (shared `PhyTableLoader`).
   bisected on the 8822C only) at 358 frames, then every bulk-OUT timed out;
   with `0xFF`, 4000/4000 clean and `LLT[1937] = 0` by the end of the run.
   The 8821C and the PCIe 8821CE ride the same constant and are unverified.
+- **An 8812BU register write can store something else, with no error**: what the
+  control transfer before it carried (a read's answer, another write's value).
+  Measured with traffic: 1466 of 801 940 writes on the receiving end, 14 of
+  762 101 on the sending one, 1-byte writes too; plain reads never in about 8
+  million. One dword read-modify-write every 100 ms was enough to clear
+  `0x9a4[31]` in the field: TX silent, RX fine. So what the driver writes again
+  and again on its own (DIG, the 8822B thermal tracker) writes only the byte or
+  half-word it means, with the BB table's bits around it, and puts it right on
+  a later pass; keep new periodic writes to that
+  (`tests/jaguar2_periodic_writes_selftest.cpp`). A full channel change runs once
+  and nothing comes after it, so the 8822B's `set_channel_bw` reads each BB and RF
+  write back and repeats it (`put`, `bb_update`, `rf_put`): `0x838` or `0x808`
+  left wrong is a dead receiver, seen on the bench. A BB field that is right
+  already is not written there; pass `always` where the write itself matters.
+  Still exposed: `fast_retune` (two or three writes, and made to be cheap),
+  `fast_set_bandwidth`, the tone-mask writes, the IQK engine's own bank (`0x1bxx`:
+  a wrong word there is a bad calibration until the next one), bring-up, TX power, the busy window,
+  the opt-in CFO tracker, and RF registers when a transfer from elsewhere (the
+  DIG step, another program reading the adapter) lands right before an RF write
+  of a change. None seen on one
+  8812AU, 8812EU, 8812CU, MT7612U and 8733BU each; the 8821C is unmeasured and
+  its thermal tracker does not have these guards.
 - **Runtime threads must survive a failed register read** (the guards: the
   DIG / thermal-track loops in `RtlJaguar2Device.cpp`). Before them, an
   uncaught `rtw_read: iostream error` in the DIG thread terminated an 8812BU AP
@@ -219,6 +313,30 @@ Jaguar1 (shared `PhyTableLoader`).
   (all three knobs on). Saturated MCS2 steady state 14.1-14.2 Mbit/s stock
   and knobs off, 13.0 with the knobs on: the price of the bound.
 
+- **An RTL8812BU comes up at USB 2 after a plug-in, in a USB 3 port too**
+  (on the few adapters seen).
+  `jaguar2_usb3_switch_reopen` (`Jaguar2Usb3Switch.h`; opt-in, rx/txdemo
+  `DEVOURER_JAGUAR2_USB3=1`) switches it with the vendor's sequence
+  (`set_usb_mode_88xx`, halmac_usb_88xx.c, for `HW_VAR_USB_MODE`) and finds it
+  again; the steps after the chip's own writes are shared with the 8852C
+  (`src/Usb3Switch.h`). One 8812BU on one Linux host. Straight after a
+  plug-in: USB 2, PAD_CTRL2 00100000; back at SuperSpeed 700 ms after the write,
+  then bring-up and RX on ch 36 as usual. Put back to USB 2 by register
+  (USB23_SW_MODE 1): the same, 702 ms. At USB 3 already, nothing done; with
+  USB23_SW_MODE set to 2 by hand at USB 2 (a switch that did not take), refused
+  with a warning and RX at USB 2. PAD_CTRL2's delay byte is 0 after a plug-in and
+  the 4 written survives the switch, which is how the adapter is recognized;
+  the vendor's driver writes the same 4. It switches only with a valid EFUSE map
+  (id `0x8129`) whose logical `0x06` bit 7 is set, as the vendor's
+  `Hal_ReadUsbModeSwitch`; both hold on that one. A second 8812BU (TP-Link T3U,
+  another host, measured in the review of #649): 480 to 5000 Mbit/s, back after
+  640 ms, RX on ch 36 as usual. The refusals, the other ways it can end and the
+  8852C's side run on a simulated bus in `tests/usb3_switch_selftest.cpp`. Not
+  tested on hardware: a port or cable without USB 3 lines (an 8852C was refused
+  on such a port, by the same shared check), two switched or plugged in at the
+  same time (with another 8812BU idle at USB 3 the right one was found, once),
+  Windows and macOS.
+
 ## TX power
 
 Per-rate indices are computed in software and written 4 rates per dword into
@@ -252,11 +370,12 @@ where they can be kept true. What is specific to this die:
 
 Measured on an RTL8822BU with the reset removed: arm, `Stop()`, retune, read
 reports `spoil=retuned`; with it, `spoil=none`. Note this `Stop()` does NOT
-tear the chip down — it only joins `stop_pwrtrack()`/`stop_dig()` — so after
+tear the chip down — it only joins the thermal thread and stops the DIG one
+(which its RX loop joins) — so after
 the reset the sampled path still answers, with a live 2 ms window. That is
 why the on-air `revive` arm asserts the spoil REASON rather than the reading's
 validity: asserting "invalid" would encode another family's teardown depth as
-a contract and fail this one. Neither joined thread takes the CCX lock.
+a contract and fail this one. Neither thread takes the CCX lock.
 
 `GetRxEnergy(with_nhm=true)` runs the shared CCX window (`src/NhmReader.h`) on
 the 11AC register map; on-air validated on an RTL8822BU.

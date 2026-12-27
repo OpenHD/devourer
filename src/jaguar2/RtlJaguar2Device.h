@@ -343,6 +343,14 @@ private:
   devourer::AmpduMode _ampdu;
   /* Bring-up completion: gates the live apply in the TX-power setters. */
   bool _brought_up = false;
+  int _iqk_band2g = -1; /* the band of the last IQK: 1 = 2.4G, 0 = 5G, -1 = none run */
+  bool _iqk_due = false; /* a band change's IQK was broken off; under _reg_mu */
+  void set_channel_locked(const SelectedChannel &channel);
+  void tune_locked(const SelectedChannel &channel); /* see the definition */
+  /* Set just before bring-up's first power_on(), and never cleared: the chip
+   * may be powered even when that bring-up then throws. Gates
+   * usb_power_down. */
+  bool _power_on_tried = false;
   /* Re-program TXAGC from the current knob state at the current channel:
    * flat override (+offset) via set_tx_power_flat, else the efuse per-rate
    * path with the offset folded. Called from bring_up and live from the
@@ -426,13 +434,22 @@ private:
   /* StartRxLoop stop request (StopRxLoop). volatile (not atomic) to match the
    * signal-flag pattern used across the library (g_devourer_should_stop). */
   volatile bool _rx_stop = false;
-  /* True while the RX reap loop runs; pcie_quiesce waits for it to return
-   * before the card-disable sequence stops the DMA under it. */
+  /* True from the entry of start_rx_loop until its DIG thread is joined. A
+   * bring-up or a second loop is refused meanwhile; pcie_quiesce waits for it
+   * before the card-disable sequence stops the DMA under the loop. */
   std::atomic<bool> _rx_running{false};
+  void refuse_if_rx_running(const char *what) const;
   /* PCIe only: stop the chip's DMA before the transport unmaps the slab
    * (Stop() and the destructor; idempotent). */
   void pcie_quiesce();
   bool _pcie_quiesced = false;
+  /* RX filter closed, TRX off, card-disable: the power-down that
+   * pcie_quiesce and usb_power_down share. Caller holds _reg_mu. */
+  void power_down_locked();
+  /* USB only: the chip powered down by the destructor, so that an adapter
+   * left plugged in stops drawing on its host (Stop() leaves it up). Off
+   * with tuning.teardown_power_down. */
+  void usb_power_down();
 
   void start_rx_loop(Action_ParsedRadioPacket packetProcessor, bool clear_stale);
 

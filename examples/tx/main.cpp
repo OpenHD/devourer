@@ -63,8 +63,15 @@
 #include "RtlAdapter.h"
 #include "SignalStop.h"
 #include "UsbOpen.h"
+#if defined(DEVOURER_HAVE_KESTREL)
+#include "kestrel/KestrelUsb3Switch.h"
+#endif
+#if defined(DEVOURER_HAVE_JAGUAR2_8822B)
+#include "jaguar2/Jaguar2Usb3Switch.h"
+#endif
 #if defined(DEVOURER_HAVE_PCIE)
 #include "PcieTransport.h"
+#include "pcie_env.h"
 #endif
 #include "WiFiDriver.h"
 #include "IRtlRadio.h"
@@ -663,6 +670,42 @@ int main(int argc, char **argv) {
       session.adopt_handle(handle);
       return 1;
     }
+    /* DEVOURER_KESTREL_USB3=1: move an 8852C found at USB 2 onto USB 3 before
+     * bring-up (opt-in; contract in src/kestrel/KestrelUsb3Switch.h). Any
+     * other value, empty included, leaves the adapter alone. Not on a shared
+     * fd: it cannot follow a re-enumeration. */
+#if defined(DEVOURER_HAVE_KESTREL)
+    if (const char *usb3 = std::getenv("DEVOURER_KESTREL_USB3");
+        !termux_mode && usb3 != nullptr && std::string(usb3) == "1") {
+      rc = devourer::kestrel_usb3_switch_reopen(context, handle, logger,
+                                                usb_lock);
+      devourer::Ev(*g_ev, "init.timing")
+          .f("stage", "txdemo.usb3_switch")
+          .f("ms", ms_since_start());
+      if (rc != 0) {
+        if (handle != nullptr)
+          session.adopt_handle(handle);
+        return 1;
+      }
+    }
+#endif
+    /* DEVOURER_JAGUAR2_USB3=1: the same for an RTL8812BU / 8822BU
+     * (jaguar2/Jaguar2Usb3Switch.h). */
+#if defined(DEVOURER_HAVE_JAGUAR2_8822B)
+    if (const char *usb3 = std::getenv("DEVOURER_JAGUAR2_USB3");
+        !termux_mode && usb3 != nullptr && std::string(usb3) == "1") {
+      rc = devourer::jaguar2_usb3_switch_reopen(context, handle, logger,
+                                                usb_lock);
+      devourer::Ev(*g_ev, "init.timing")
+          .f("stage", "txdemo.usb3_switch")
+          .f("ms", ms_since_start());
+      if (rc != 0) {
+        if (handle != nullptr)
+          session.adopt_handle(handle);
+        return 1;
+      }
+    }
+#endif
     session.adopt_handle(handle);
     session.adopt_lock(usb_lock);
   }
@@ -810,7 +853,8 @@ int main(int argc, char **argv) {
   std::unique_ptr<IRadio> owned_device;
 #if defined(DEVOURER_HAVE_PCIE)
   if (pcie_bdf) {
-    auto transport = devourer::PcieTransport::Open(pcie_bdf, logger);
+    auto transport = devourer::PcieTransport::Open(
+        pcie_bdf, logger, pcie_config_from_env());
     if (!transport)
       return 1;
     devourer::Ev(*g_ev, "init.timing")
@@ -2097,7 +2141,8 @@ int main(int argc, char **argv) {
       /* Three failures: `attempted` stays set so a later stop() tries again. */
       log->error("DEVOURER_TX_BEACON_TU: StopBeacon failed 3 times - the "
                  "beacon may keep airing until the adapter is re-enumerated "
-                 "or powered down (Jaguar2 has no teardown power-down)");
+                 "or powered down (Jaguar2 powers down as the device goes, "
+                 "unless DEVOURER_TEARDOWN_POWER_DOWN=0)");
     }
     /* The device is about to be destroyed: stop calling into it. */
     void detach() { dev = nullptr; }

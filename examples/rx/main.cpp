@@ -48,6 +48,9 @@
 #if defined(DEVOURER_HAVE_8733B)
 #include "rtl8733b/Rtl8733bDevice.h"
 #endif
+#if defined(DEVOURER_HAVE_MT7921)
+#include "mt7921/Mt7921Radio.h"
+#endif
 #if defined(DEVOURER_HAVE_KESTREL)
 #include "kestrel/RtlKestrelDevice.h"
 #endif
@@ -64,6 +67,9 @@
 #include "IRtlRadio.h"
 #include "env_config.h"
 #include "usb_select.h"
+#if defined(DEVOURER_HAVE_SDIO)
+#include "SdioTransport.h"
+#endif
 #if defined(DEVOURER_HAVE_PCIE)
 #include "PcieTransport.h"
 #include "pcie_env.h"
@@ -1456,6 +1462,71 @@ static void packetProcessor(const Packet &packet) {
   }
 }
 
+/* Backend-scoped measurement hook. Scheduling belongs to each measured
+ * concrete backend so the delay starts after its arm/bring-up rather than
+ * racing Init from a generic side thread. Refuse unmeasured paths: a green
+ * run that cleared a cold port before Init armed it is false evidence. */
+static bool schedule_ack_disarm(const Logger_t &logger, IRadio *radio) {
+  if (const char *d = std::getenv("DEVOURER_ACK_DISARM_AFTER_MS")) {
+    const char *responder = std::getenv("DEVOURER_ACK_RESPONDER");
+    if (responder == nullptr) {
+      logger->warn("DEVOURER_ACK_DISARM_AFTER_MS ignored: no "
+                   "DEVOURER_ACK_RESPONDER was configured");
+    } else if (!devourer::parse_mac(responder)) {
+      logger->error("DEVOURER_ACK_DISARM_AFTER_MS requires a valid "
+                    "DEVOURER_ACK_RESPONDER MAC");
+      return false;
+    } else {
+      char *end = nullptr;
+      errno = 0;
+      const unsigned long long ms = std::strtoull(d, &end, 10);
+      if (errno != 0 || end == d || *end != '\0' || d[0] == '-' ||
+          ms > (std::numeric_limits<uint32_t>::max)()) {
+        logger->error("DEVOURER_ACK_DISARM_AFTER_MS='{}' is not a valid "
+                      "non-negative 32-bit millisecond delay",
+                      d);
+        return false;
+      }
+      bool scheduled = false;
+#if defined(DEVOURER_HAVE_JAGUAR1)
+      if (auto *jaguar1 = dynamic_cast<RtlJaguarDevice *>(radio))
+        scheduled = jaguar1->ScheduleAckResponderDisarmForTest(
+            static_cast<uint32_t>(ms));
+#endif
+#if defined(DEVOURER_HAVE_8733B)
+      if (auto *rtl8733b = dynamic_cast<Rtl8733bDevice *>(radio)) {
+        rtl8733b->ScheduleAckResponderDisarmForTest(
+            static_cast<uint32_t>(ms));
+        scheduled = true;
+      }
+#endif
+#if defined(DEVOURER_HAVE_KESTREL)
+      if (auto *kestrel = dynamic_cast<RtlKestrelDevice *>(radio)) {
+        kestrel->ScheduleAckResponderDisarmForTest(static_cast<uint32_t>(ms));
+        scheduled = true;
+      }
+#endif
+#if defined(DEVOURER_HAVE_MT7921)
+      if (auto *mt7921 = dynamic_cast<Mt7921Radio *>(radio)) {
+        mt7921->ScheduleAckResponderDisarmForTest(static_cast<uint32_t>(ms));
+        scheduled = true;
+      }
+#endif
+      if (!scheduled) {
+        logger->error(
+            "DEVOURER_ACK_DISARM_AFTER_MS is supported only by RTL8733B, "
+            "the Jaguar1/CHIP_8812 path (measured on RTL8812AU), Kestrel "
+            "(measured on RTL8852BU and RTL8832CU) and the MT7921/MT7922; "
+            "refusing {}",
+            devourer::generation_name(
+                radio->GetAdapterCaps().generation));
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 int main(int argc, char **argv) {
   libusb_context *ctx;
   int rc;
@@ -1501,6 +1572,71 @@ int main(int argc, char **argv) {
    * joined before the adapter is released. Each early return from here on
    * unwinds whatever has been adopted so far. */
   devourer::DeviceSession session{logger};
+
+#if defined(DEVOURER_HAVE_SDIO)
+  /* DEVOURER_SDIO_DEV=/dev/devourer_sdio0 — drive an SDIO adapter (RTL8733BS)
+   * through the devourer_sdio shim instead of libusb. Minimal RX flow, as on
+   * the PCIe branch below: transport -> factory -> Init. */
+  if (const char *sdio_dev = std::getenv("DEVOURER_SDIO_DEV")) {
+    auto transport = devourer::SdioTransport::Open(sdio_dev, logger);
+    if (!transport)
+      return 1;
+    devourer::Ev(*g_ev, "init.timing")
+        .f("stage", "demo.open_device")
+        .f("ms", ms_since_start());
+    WiFiDriver wifi_driver(logger);
+    auto owned_device = wifi_driver.CreateRadioSdio(
+        std::move(transport), devourer_config_from_env());
+    if (!owned_device) {
+      logger->error("No driver for this SDIO chip in this build — exiting");
+      return 1;
+    }
+    session.adopt_device(std::move(owned_device));
+    IRadio *const dev = session.device();
+    devourer::Ev(*g_ev, "init.timing")
+        .f("stage", "demo.create_device")
+        .f("ms", ms_since_start());
+    devourer::emit_adapter_caps(*g_ev, dev);
+    if (const char *sta = std::getenv("DEVOURER_STA_IDENTITY");
+        sta != nullptr && *sta != '\0') {
+      logger->error("DEVOURER_STA_IDENTITY is wired on the USB path only - "
+                    "refusing rather than running an unarmed station");
+      return 1;
+    }
+    int sch = 6;
+    if (const char *ch_env = std::getenv("DEVOURER_CHANNEL"))
+      sch = std::atoi(ch_env);
+    ChannelWidth_t swidth = CHANNEL_WIDTH_20;
+    uint8_t soff = 0;
+    if (const char *bw_env = std::getenv("DEVOURER_BW")) {
+      if (std::atoi(bw_env) == 40) {
+        swidth = CHANNEL_WIDTH_40;
+        soff = 1;
+        if (const char *off_env = std::getenv("DEVOURER_CHOFFSET"))
+          soff = static_cast<uint8_t>(std::atoi(off_env));
+      }
+    }
+    if (const char *nb = std::getenv("DEVOURER_NB_BW")) {
+      if (std::atoi(nb) == 10) {
+        swidth = CHANNEL_WIDTH_10;
+        soff = 0;
+      }
+    }
+    logger->info("SDIO RX: {} ch={} bw={}", sdio_dev, sch, (int)swidth);
+    try {
+      dev->Init(packetProcessor,
+                SelectedChannel{.Channel = static_cast<uint8_t>(sch),
+                                .ChannelOffset = soff,
+                                .ChannelWidth = swidth});
+    } catch (const std::exception &e) {
+      logger->error("SDIO bring-up failed: {}", e.what());
+      return 1;
+    }
+    dev->Stop();
+    emit_txhit_final();
+    return 0;
+  }
+#endif /* DEVOURER_HAVE_SDIO */
 
 #if defined(DEVOURER_HAVE_PCIE) || defined(DEVOURER_HAVE_MT7921)
   /* DEVOURER_PCIE_BDF=0000:01:00.0 — drive a PCIe adapter (RTL8821CE) through
@@ -1551,6 +1687,19 @@ int main(int argc, char **argv) {
       logger->error("DEVOURER_STA_IDENTITY is wired on the USB path only - "
                     "refusing rather than running an unarmed station");
       return 1;
+    }
+    if (const char *d = std::getenv("DEVOURER_ACK_DISARM_AFTER_MS")) {
+      bool measured = false; /* of the PCIe chips */
+#if defined(DEVOURER_HAVE_MT7921)
+      measured = dynamic_cast<Mt7921Radio *>(dev) != nullptr;
+#endif
+      if (!measured) {
+        logger->error("DEVOURER_ACK_DISARM_AFTER_MS='{}': over PCIe only the "
+                      "MT7921 and MT7922", d);
+        return 1;
+      }
+      if (!schedule_ack_disarm(logger, dev))
+        return 1;
     }
     int pch = 36;
     /* DEVOURER_BAND=6 -> 6 GHz (the RTL8852CE is tri-band like the 8852CU);
@@ -1771,60 +1920,8 @@ int main(int argc, char **argv) {
   const auto sta_req = devourer::station_arm_request_from_env(logger, sta_bad);
   if (sta_bad)
     return 1;
-  /* Backend-scoped measurement hook. Scheduling belongs to each measured
-   * concrete backend so the delay starts after its arm/bring-up rather than
-   * racing Init from a generic side thread. Refuse unmeasured paths: a green
-   * run that cleared a cold port before Init armed it is false evidence. */
-  if (const char *d = std::getenv("DEVOURER_ACK_DISARM_AFTER_MS")) {
-    const char *responder = std::getenv("DEVOURER_ACK_RESPONDER");
-    if (responder == nullptr) {
-      logger->warn("DEVOURER_ACK_DISARM_AFTER_MS ignored: no "
-                   "DEVOURER_ACK_RESPONDER was configured");
-    } else if (!devourer::parse_mac(responder)) {
-      logger->error("DEVOURER_ACK_DISARM_AFTER_MS requires a valid "
-                    "DEVOURER_ACK_RESPONDER MAC");
-      return 1;
-    } else {
-      char *end = nullptr;
-      errno = 0;
-      const unsigned long long ms = std::strtoull(d, &end, 10);
-      if (errno != 0 || end == d || *end != '\0' || d[0] == '-' ||
-          ms > (std::numeric_limits<uint32_t>::max)()) {
-        logger->error("DEVOURER_ACK_DISARM_AFTER_MS='{}' is not a valid "
-                      "non-negative 32-bit millisecond delay",
-                      d);
-        return 1;
-      }
-      bool scheduled = false;
-#if defined(DEVOURER_HAVE_JAGUAR1)
-      if (auto *jaguar1 = dynamic_cast<RtlJaguarDevice *>(rtlDevice))
-        scheduled = jaguar1->ScheduleAckResponderDisarmForTest(
-            static_cast<uint32_t>(ms));
-#endif
-#if defined(DEVOURER_HAVE_8733B)
-      if (auto *rtl8733b = dynamic_cast<Rtl8733bDevice *>(rtlDevice)) {
-        rtl8733b->ScheduleAckResponderDisarmForTest(
-            static_cast<uint32_t>(ms));
-        scheduled = true;
-      }
-#endif
-#if defined(DEVOURER_HAVE_KESTREL)
-      if (auto *kestrel = dynamic_cast<RtlKestrelDevice *>(rtlDevice)) {
-        kestrel->ScheduleAckResponderDisarmForTest(static_cast<uint32_t>(ms));
-        scheduled = true;
-      }
-#endif
-      if (!scheduled) {
-        logger->error(
-            "DEVOURER_ACK_DISARM_AFTER_MS is supported only by RTL8733B, "
-            "the Jaguar1/CHIP_8812 path (measured on RTL8812AU) and Kestrel "
-            "(measured on RTL8852BU and RTL8832CU); refusing {}",
-            devourer::generation_name(
-                rtlDevice->GetAdapterCaps().generation));
-        return 1;
-      }
-    }
-  }
+  if (!schedule_ack_disarm(logger, rtlDevice))
+    return 1;
   /* The BB-debug-port / queue-depth research helpers are Jaguar1-only, so
    * they live on RtlJaguarDevice rather than the IRadio interface. The
    * whole block compiles out when Jaguar1 support isn't built; when it is, the

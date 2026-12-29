@@ -2,7 +2,8 @@
 
 Deep per-backend facts for this subtree, loaded alongside the root CLAUDE.md.
 Chips: RTL8731BU / RTL8733BU, chip-id `0x16`, USB PIDs `0bda:f72b` and
-`0bda:b733`. 1T1R 802.11b/g/n.
+`0bda:b733`; and the RTL8733BS, the same die on SDIO (`024c:b733`), through
+the SDIO transport ("SDIO" below). 1T1R 802.11b/g/n.
 
 This is **not** a Jaguar variant. HALMAC 87xx has its own power sequence,
 firmware layout, MAC register map, descriptor geometry and PHY path, which is
@@ -16,7 +17,8 @@ enable/disable power sequence, system-cfg), `Halmac8733bMac` (MAC init,
 firmware download, EFUSE read + packed-map decode, monitor RX config),
 `Phy8733b` (BB/RF table apply, channel plan, TXAGC, TSSI), plus the header-only
 `FrameParser8733b` (RX descriptor + PHY status), `TxDescriptor8733b` (40-byte
-TX descriptor encoder and the modulation-admission predicates) and
+TX descriptor encoder and the modulation-admission predicates),
+`SdioTxGate8733b` (the RTL8733BS host-side TX page accounting, pure) and
 `Rtl8733bUsbIds`.
 
 BB/AGC/RF tables ride the shared `PhyTableLoader` (`check_positive` walker)
@@ -184,6 +186,119 @@ against, not as constants. (RF-domain quantities are measured on the
   safe against a partially enabled card; latching the flag on success would
   skip rollback in exactly the case that needs it.
 
+## SDIO (RTL8733BS)
+
+One HAL, two buses: everything above the transport — firmware image, PHY
+tables, descriptors, the RX aggregate walk (`_RND8`, identical on both), TSSI —
+is shared, and the bus differences sit behind `_device.is_sdio()`. The vendor
+reference for all of it is `reference/rtl8733bs` (the USB drop has no SDIO
+sources). What is different:
+
+- **Register access has two modes, and the HAL tells the transport which.**
+  With the MAC off, its registers answer only through the SDIO-local indirect
+  window by CMD52; with it on, CMD53 reaches them directly.
+  `Rtl8733bBringup` calls `set_mac_power()` where the vendor flips
+  `mac_pwr` / `pwr_off_flow_flag`: on after the whole card-enable flow, off
+  before the first card-disable write. The transport starts in the off mode,
+  which is correct in either state and merely slow — that is what lets the
+  factory read the chip-id from a chip in any condition.
+- **Power sequence**: the `INTF_SDIO`/`INTF_ALL` rows of the vendor flows,
+  including the bus-suspend release (`HSUS_CTRL`) and the card-disable rows
+  addressed in the `0x1026xxxx` domain (MAC registers by direct CMD52 — the
+  only access that survives `0x0005[1]`).
+- **Queue map**: management rides the EXTRA DMA mapping (`TXDMA_PQ_MAP`
+  `0xc5a0`), EXTRA gets its own eight pages, and the public pool is 195 pages
+  instead of 203. Frames are written to the TX FIFO of their queue
+  (`sdio_fifo_for_qsel_8733b`); firmware pages go to HIGH.
+- **TX flow control is the host's job.** USB NAKs a full FIFO; on SDIO a
+  write the chip has no pages for is lost. `sdio_tx_admit_locked` keeps the
+  vendor's shadow of the free-page and OQT counters, debits it per frame and
+  re-reads `REG_SDIO_FREE_TXPG` only when the shadow says there is no room —
+  so the send path does no bus read while there is headroom, and one 13-byte
+  CMD53 per poll while the FIFO is full, for up to the 100 ms the USB path
+  gives a NAKing endpoint. The gate is strictly-greater, as the vendor has
+  it. No packet-offset shim (that exists for the USB max-packet boundary) and
+  no multi-frame aggregation on this bus.
+- **RX is interrupt-driven**: the shim's handler zeroes HIMR to quench the
+  level-triggered card interrupt, the transport reads HISR + RX_REQ_LEN in
+  one CMD53, drains the RX FIFO while a length is pending, and writes the
+  mask back. RX aggregation runs in DMA mode with the vendor's SDIO
+  threshold; an aggregate is bounded by the 16 KiB RX FIFO.
+- **EFUSE**: the MAC address is at logical `0x11A` (`0x108` on USB); the
+  VID/PID fields are USB-block contents and read zero.
+
+Measured on one unit (LB-LINK BL-M8733BS2, cut D, 50 MHz SD high-speed, on a
+Hi3519DV500 board), all figures 2000-frame bursts at 500 fps unless noted:
+TX to an external-antenna RTL8832CU witness 77–92% across CCK/OFDM/HT on
+ch 6 and 97–98% on ch 36 at 20 and 40 MHz (the ch 36 MCS7/20 cell read
+76–90% later the same day on the same binary, MCS0/4 unmoved, cause not
+isolated — 97% is that pairing's best, not its level); RX from an RTL8812BU 97–100%
+(MCS7/20 88% on ch 6, MCS7/40 79% on ch 36) with zero malformed aggregates;
+max-duty bursts of 20 000 frames complete with zero failed submissions at
+~4.0 k fps (6M, PHY-limited, the gate back-pressuring) and ~8.5 k fps
+(MCS7/20). The same TX runs read 0.8% at MCS7/20 and 30% at 54M on an
+internal-antenna Archer T3U on ch 6 while the 8832CU held 77–80% — that is
+the T3U's known cliff, and the reason both witnesses were up. A session
+after a SIGKILLed one takes the "MAC found powered" path (card-disable, then
+the normal flow) and delivers inside the clean-start band: 98.9% against
+98.6% over three rounds (`tests/sdio_unclean_exit.sh`); so do sessions
+after a kill mid-flood (`KILL=tx`) and after kills timed into power-on, the
+firmware download and the PHY tables (`KILL=early`), 2000/2000 each.
+
+On-air throughput at zero gap (`tests/sdio_bench_onair.sh`, SDR occupancy)
+is within a few percent of the USB sibling on the same board at 20 MHz; the
+table, and a 40 MHz cell where the SDR under-reads this module, are in
+`docs/rtl8733b.md` "RTL8733BS over SDIO".
+
+**The page gate re-reads `REG_SDIO_FREE_TXPG` back to back and does not
+sleep per read** (`sdio_tx_admit_locked`; the vendor's cadence, a 1 ms yield
+every ~127 reads). With a 200 µs sleep per read throughput was a quarter
+lower: the
+board's kernel has no high-resolution timers, the sleep was a ~6 ms tick,
+and one sleep per 25 frames ate 275 µs of a 398 µs frame period. Never put a
+sub-millisecond sleep in a per-frame path and assume it is one.
+
+**The Hi3519DV500 board goes down under radio work.** Six times with the
+camera pipeline running and the SoC at 94–100 °C (`ipcinfo --temp`) —
+floods, 1M bursts, one receive-only run — and none in hours with `majestic`
+stopped (57–60 °C). Those had no console and are unexplained: temperature
+and supply load fell together, none was re-provoked hot, and one was
+receive-only, so PA duty is not required for it.
+Stop majestic before a long run there and log the console (`ttyAMA0`,
+115200). A seventh came cool and is the vendor driver's: its monitor-mode
+injection writes CMD53 from the netdev transmit call (`BUG: scheduling while
+atomic` per frame) and a zero-gap flood ends in a kernel panic
+(`panic_on_oops=1`, `panic=20`). Do not zero the panic timer on a board you
+cannot reach: it stays down until someone power-cycles it.
+
+**The BL-M8733BS2 on that board is ~20 dB weaker than the USB module beside
+it, both directions** (RSSI readings in `docs/rtl8733b.md`). Reciprocal, so
+the antenna or its feed. Its MCS7 cells sit near a cliff; do not chase
+their swings in the code.
+
+Bus timing against that USB module, same board (`tests/sdio_usb_timing.sh`;
+the figures are the table in `docs/timing-accuracy.md` "One die on USB and
+on SDIO"): a live register read and an idle-channel `ReadTsf` are several
+times cheaper over SDIO, but under an RX flood the SDIO read queues behind
+the receive transfers and its tail becomes USB's, while USB's barely moves.
+Submit-to-air is the same on both. On SDIO `ReadTsf` throws when the
+transport's error count moves during the read, since a refused CMD53 reads
+as zeros rather than failing.
+
+That USB module doubles as the USB-path regression on the same host: probe
+green with the USB queue profile, TX MCS0/20 96–98% at both witnesses, RX
+95–96% on ch 36. Its MCS7/20 TX read 60–66% at the 8832CU and 96% at the
+T3U while the SDIO module read 95–98% and 83–86% — two modules, two antenna
+positions, so a link comparison and not a bus one.
+
+A-MPDU, the retry limit and a hardware-ACK peer, the CCA gates and
+`FastRetune` were each run over SDIO beside the USB module and agree with
+it (`tests/sdio_features_onair.sh`; table in `docs/rtl8733b.md` "RTL8733BS
+over SDIO"). 10 MHz narrowband delivers over SDIO on ch 149; it has no USB
+cell beside it there. Not
+exercised on this bus: CCX TX reports, UHS timing, and any vendor-driver
+control — the vendor's monitor injection panics that kernel.
+
 ## Admission contract
 
 What is admitted and why each refusal exists is doc-commented at the predicates
@@ -288,7 +403,7 @@ untouched) and fall back to the full path.
 
 ## Not ported
 
-`ReadTsf`/beacons, `FastSetBandwidth`, the flat-index / per-rate-diff TX-power knobs
+Beacons and every TSF write (`ReadTsf` alone is ported), `FastSetBandwidth`, the flat-index / per-rate-diff TX-power knobs
 (`SetTxPowerIndexOverride`, `SetTxPowerRateDiffs`, `ReApplyTxPower` — only the
 relative `SetTxPowerOffsetQdb` is ported) and `rx.path` per-chain telemetry.
 These inherit `IRadio`'s not-ported defaults (`false`, `0`, or a full-path

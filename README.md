@@ -104,6 +104,7 @@ Bandwidth cells are devourer's measured on-air TX throughput (Mbps, HT MCS7,
 | **RTL8822EU**                 | 2T2R + BT         | —             | —             | —                | —                | not benchmarked. 5/10 MHz capable |
 | **RTL8731BU**                 | 1T1R              | —             | —             | —                | —                | bare unbranded 1T1R module (`0bda:f72b`, cut D): monitor RX and CCK/legacy/HT raw TX validated on 2.4 GHz, legacy/HT on 5 GHz, 20/40 MHz. Not benchmarked. [Status and test limits](docs/rtl8733b.md) |
 | **RTL8733BU**                 | 1T1R + BT         | 62            | 50            | 50               | —                | LB-LINK BL-M8733BU2-L (`0bda:b733`); rides the RTL8731BU (RTL8733B) code path. 10 MHz capable |
+| **RTL8733BS** (SDIO)          | 1T1R + BT         | 52            | 48            | 49               | —                | LB-LINK BL-M8733BS2 (`024c:b733`); rides the RTL8733B code path over SDIO (`DEVOURER_SDIO`). Figures and their conditions: [the SDIO record](docs/rtl8733b.md#what-was-measured) |
 | **RTL8821CE** (PCIe)          | 1T1R + BT         | —             | —             | —                | —                | Radxa X4 onboard Wi-Fi (`10ec:c821`); not benchmarked |
 | **RTL8822BE** (PCIe)          | 2T2R + BT         | —             | —             | —                | —                | HP combo M.2 module (`10ec:b822`); not benchmarked |
 | **RTL8822CE** (PCIe)          | 2T2R + BT         | —             | —             | —                | —                | M.2 module (`10ec:c822`); not benchmarked |
@@ -115,7 +116,7 @@ Bandwidth cells are devourer's measured on-air TX throughput (Mbps, HT MCS7,
 | **RTL8852CE** (11ax, PCIe)    | 2T2R + BT         | —             | —             | —                | —          | M.2 2230 module (`10ec:c852`); rides the 8852C code path over vfio-pci. Monitor RX + TX injection on-air validated on 5 and 6 GHz against a USB 8852C witness ([cells](tests/pcie_8852ce_onair.sh)); not benchmarked |
 | **RTL8852CU** (11ax)          | 2T2R + BT         | —             | —             | —                | —          | "8852" branding of the same 8852C die; rides the 8832CU code path. Not benchmarked. 5/10 and 160 MHz capable; HE ER SU + DCM extended range |
 | **MT7612U** (MediaTek)        | 2T2R              | ‖             | ‖             | —                | —          | Alfa AWUS036ACM / Aukey USBAC1200 (`0e8d:7612`) and 15 OEM ids; MediaTek, opt-in with `-DDEVOURER_MT7612U=ON`. 20/40/80 MHz; no 5/10 MHz, no fast retune. [Measured record](docs/mt7612u.md) |
-| **MT7921E / MT7922E** (MediaTek, 11ax, PCIe) | 2T2R + BT | —   | —             | —                | —          | `14c3:7961`, `14c3:0616`; Linux/vfio, opt-in with `-DDEVOURER_MT7921=ON`. 20/40/80 MHz RX and raw TX on 2.4 and 5 GHz, HE included; the MT7922 also receives on 6 GHz; no ACK or retransmission. [Measured record](docs/mt7921.md) |
+| **MT7921E / MT7922E** (MediaTek, 11ax, PCIe) | 2T2R + BT | —   | —             | —                | —          | `14c3:7961`, `14c3:0616`; Linux/vfio, opt-in with `-DDEVOURER_MT7921=ON`. 20/40/80 MHz RX and raw TX on 2.4 and 5 GHz, HE included; the MT7922 also receives on 6 GHz; ACK, retransmission and TX reports. [Measured record](docs/mt7921.md) |
 | **MT7610U** (MediaTek)        | 1T1R              | RX only       | RX only       | RX only          | —                | `0e8d:7610` (MT7630U/MT7650U ids routed, untested); receive-only monitor backend, opt-in with `-DDEVOURER_MT76X0U=ON`. 20/40 MHz; no 80 MHz, no 5/10 MHz, no fast retune; VHT RX not yet demonstrated. [Measured record](docs/mt76x0u.md) |
 
 `†` = works on-air but the reading varies run-to-run (bracketed = best clean
@@ -183,8 +184,9 @@ record](docs/mt76x0u.md).
 
 The **MT7921E / MT7922E** backend (`src/mt7921/`, `-DDEVOURER_MT7921=ON`) is
 802.11ax over PCIe, through vfio-pci on Linux. It receives in monitor mode and
-injects legacy, HT, VHT and HE frames at a rate chosen per frame. Every frame is
-sent once: ACK, retransmission and aggregation are not ported. Firmware is
+injects legacy, HT, VHT and HE frames at a rate chosen per frame. It
+acknowledges frames to one address, and sends its own unicast frames from that address
+again until they are acknowledged. Aggregation is not ported. Firmware is
 not included: take it from linux-firmware, decompressed
 (`DeviceConfig.mt7921.firmware_dir`). The card's network interface is gone while
 devourer uses it, and transmit starts at the firmware's own full power, with no
@@ -256,7 +258,10 @@ two Wi-Fi 6 dies takes it to ~4.2 MB (their verbatim-vendored halbb/halrf plane
 is the single largest contributor). `DEVOURER_PCIE` (default OFF, Linux-only)
 adds the vfio-pci transport for the RTL8821CE, RTL8822BE, RTL8822CE, RTL8852BE and RTL8852CE. It also has an opt-in mode without an IOMMU for the
 RTL8822CE, in which nothing keeps the card from writing to any memory of the
-machine (`CLAUDE.md`, **PCIe without an IOMMU**).
+machine (`CLAUDE.md`, **PCIe without an IOMMU**). `DEVOURER_SDIO` (default OFF, Linux-only)
+adds the SDIO transport for the RTL8733BS, which needs the small pass-through
+kernel module in `kmod/devourer_sdio/` on the SDIO host
+([details](docs/rtl8733b.md#rtl8733bs-over-sdio)).
 
 ## Using the library
 

@@ -1,5 +1,7 @@
 #include "CancellableThread.h"
 #include "Rtl8733bDevice.h"
+#include "RtlTsf.h"
+#include <ios>
 
 #include <algorithm>
 #include <chrono>
@@ -47,6 +49,9 @@ Rtl8733bDevice::~Rtl8733bDevice() {
 void Rtl8733bDevice::bring_up_to_phy() {
   if (_phy_ready)
     return;
+  /* The queues are about to be reset: credits counted against the last
+   * session's pages say nothing about this one's. */
+  _sdio_fs = {};
   if (!_firmware_ready) {
     _chip = _bringup.read_chip_info();
     if (!_chip.matches())
@@ -533,8 +538,9 @@ void Rtl8733bDevice::start_rx_loop(
           urb_bytes, rtl8733b::kRxAggregateBytes8733b);
     urb_bytes = rtl8733b::kRxAggregateBytes8733b;
   }
-  _logger->info("RTL8733B RX: entering async loop ch={} urb={}x8",
-                rx_channel, urb_bytes);
+  _logger->info("RTL8733B RX: entering {} loop ch={} urb={}x8",
+                _device.is_sdio() ? "SDIO interrupt" : "async", rx_channel,
+                urb_bytes);
   try {
     _device.bulk_read_async_loop(urb_bytes, 8, on_data, [this]() -> bool {
       return _rx_stop || g_devourer_should_stop;
@@ -638,9 +644,14 @@ bool Rtl8733bDevice::send_packet(const uint8_t *packet, size_t length) {
   if (radiotap_length == 0)
     return false;
   const size_t frame_len = length - radiotap_length;
-  const uint8_t packet_offset = devourer::single_block_pkt_offset(
-      rtl8733b::kTxDescSize, frame_len,
-      devourer::usb_bulk_mps(_device.speed()));
+  /* The packet-offset shim exists to keep a transfer off a bulk max-packet
+   * multiple; SDIO has no such boundary. */
+  const uint8_t packet_offset =
+      _device.is_sdio()
+          ? uint8_t{0}
+          : devourer::single_block_pkt_offset(
+                rtl8733b::kTxDescSize, frame_len,
+                devourer::usb_bulk_mps(_device.speed()));
   std::vector<uint8_t> usb_frame(rtl8733b::kTxDescSize +
                                      static_cast<size_t>(packet_offset) * 8u +
                                      frame_len,
@@ -655,6 +666,9 @@ bool Rtl8733bDevice::send_packet(const uint8_t *packet, size_t length) {
    * tested f72b). Use synchronous TX so every submission has an
    * immediate, bounded result and no buffer outlives this call. */
   const uint8_t endpoint = ep_for_qsel(usb_frame[0x05] & 0x1f);
+  if (_device.is_sdio() &&
+      !sdio_tx_admit_locked(usb_frame[0x05] & 0x1f, usb_frame.size()))
+    return false;
   const uint8_t rate_hw = usb_frame[0x10] & 0x7f;
   const uint8_t rate_id = usb_frame[0x06] & 0x1f;
   const uint8_t bandwidth = (usb_frame[0x14] >> 5) & 0x3;
@@ -665,6 +679,9 @@ bool Rtl8733bDevice::send_packet(const uint8_t *packet, size_t length) {
   if (sent != static_cast<int>(usb_frame.size())) {
     _logger->error("RTL8733B TX failed/short on EP 0x{:02x}: {}/{}", endpoint,
                    sent, usb_frame.size());
+    /* Whether a refused write took pages is unknowable from here; drop the
+     * shadow so the next frame asks the chip. */
+    _sdio_fs = {};
     return false;
   }
   if (_tx_submits.fetch_add(1) == 0) {
@@ -681,7 +698,67 @@ bool Rtl8733bDevice::send_packet(const uint8_t *packet, size_t length) {
   return true;
 }
 
+/* tx_allowed_sdio_8733b for one frame. The shadow is debited per frame and
+ * only re-read from the chip when it says there is no room, so a link with
+ * headroom costs no bus traffic here; a full FIFO is polled with back-to-back
+ * 13-byte CMD53 reads until pages return or the budget — the same 100 ms the
+ * USB path gives a NAKing endpoint — runs out. */
+bool Rtl8733bDevice::sdio_tx_admit_locked(uint8_t qsel, size_t block_bytes) {
+  if (rtl8733b::sdio_qsel_is_exempt_8733b(qsel))
+    return true;
+  bool qsel_ok = false;
+  const rtl8733b::SdioTxFifo fifo =
+      rtl8733b::sdio_fifo_for_qsel_8733b(qsel, qsel_ok);
+  if (!qsel_ok) {
+    _logger->error("RTL8733B SDIO TX: QSEL 0x{:02x} has no queue mapping",
+                   qsel);
+    return false;
+  }
+  const uint32_t pages = rtl8733b::sdio_tx_pages_8733b(block_bytes);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  constexpr unsigned kSdioTxPollsPerSleep = 127;
+  unsigned empty_polls = 0;
+  for (;;) {
+    if (_sdio_fs.pages_fit(fifo, pages) && _sdio_fs.oqt_take(qsel)) {
+      _sdio_fs.debit(fifo, pages);
+      return true;
+    }
+    uint8_t raw[13] = {};
+    if (!_device.read_bytes_wide(0x10250020 /* REG_SDIO_FREE_TXPG */, raw,
+                                 sizeof(raw)))
+      return false;
+    _sdio_fs.load_free_pages(raw);
+    if (_sdio_fs.pages_fit(fifo, pages) && _sdio_fs.oqt_take(qsel)) {
+      _sdio_fs.debit(fifo, pages);
+      return true;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      if (_sdio_tx_full.fetch_add(1) < 4)
+        _logger->warn(
+            "RTL8733B SDIO TX: no room for {} pages (queue {} pub {} oqt "
+            "ac/non-ac {}/{})",
+            pages, _sdio_fs.queue(fifo), _sdio_fs.pub, _sdio_fs.ac_oqt,
+            _sdio_fs.non_ac_oqt);
+      return false;
+    }
+    /* The vendor's cadence (rtl8733bs_xmit.c over tx_allowed_sdio_8733b):
+     * re-read back to back, and give the CPU away for a millisecond only
+     * every ~127 reads. The read is itself the wait — one bus round trip —
+     * and a frame's worth of pages comes back within a few of them. A sleep
+     * per read is the wrong unit: on a kernel without high-resolution timers
+     * the shortest sleep is a scheduler tick, an order of magnitude longer
+     * than the frame being waited for. */
+    if (++empty_polls % kSdioTxPollsPerSleep == 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+}
+
 uint8_t Rtl8733bDevice::ep_for_qsel(uint8_t qsel) const {
+  if (_device.is_sdio()) {
+    bool ok = false;
+    return static_cast<uint8_t>(rtl8733b::sdio_fifo_for_qsel_8733b(qsel, ok));
+  }
   if (_device.bulk_out_ep_count() < 3)
     return _device.first_bulk_out_ep();
   switch (qsel) {
@@ -1385,7 +1462,7 @@ devourer::AdapterCaps Rtl8733bDevice::GetAdapterCaps() {
   caps.busy_airtime_measured = true;
   caps.rx_energy_ok = false;
   caps.variant = "cut-selected";
-  caps.transport = _device.is_usb() ? "usb" : "unknown";
+  caps.transport = _device.bus_name();
   caps.tx_chains = 1;
   caps.rx_chains = 1;
   caps.tx = GetTxCaps();
@@ -1670,6 +1747,22 @@ devourer::EfuseStability Rtl8733bDevice::ProbeEfuseStability(int reads) {
       status.reads, status.mismatched_reads, status.invalid_id_reads,
       status.eeprom_id);
   return status;
+}
+
+uint64_t Rtl8733bDevice::ReadTsf() {
+  std::lock_guard<std::recursive_mutex> lock(_reg_mu);
+  if (!_phy_ready)
+    return 0;
+  /* A failed USB control transfer throws on its own. A refused SDIO transfer
+   * does not: it reads as zeros and only the transport's error count moves,
+   * so half a timestamp would come back as a whole one. The count is the
+   * transport's, shared with the RX thread, so a receive failure during the
+   * read also lands here: a spurious throw, never a wrong clock. */
+  const uint64_t errs = _device.io_errors();
+  const uint64_t tsf = devourer::read_tsftr(_device);
+  if (_device.io_errors() != errs)
+    throw std::ios_base::failure("RTL8733B ReadTsf: register transfer failed");
+  return tsf;
 }
 
 devourer::FwBootStatus Rtl8733bDevice::GetFwBootStatus() {

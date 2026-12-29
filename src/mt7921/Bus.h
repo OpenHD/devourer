@@ -13,7 +13,8 @@
  *   - the frame envelope: PCIe hands over a pointer to the payload (packet
  *     format CT, 32-byte TXD), USB carries it inline (format SF, 64-byte TXD).
  *
- * Single-threaded by contract: Mt7921Radio serialises. */
+ * Single-threaded by contract: Mt7921Radio serialises. (PcieBus::poll_events() says
+ * what may run beside it.) */
 
 #include <cstddef>
 #include <cstdint>
@@ -21,8 +22,15 @@
 
 namespace mt7921 {
 
+/* What the chip says of a frame it is done with. `status` 0: sent, and for a
+ * frame that asked for one, acknowledged. */
+struct TxDone {
+  uint32_t tag, status, attempts;
+};
+
 class Bus {
 public:
+  static constexpr size_t kTxSlots = 256; /* frames in flight at most */
   virtual ~Bus() = default;
 
   virtual uint32_t rr(uint32_t addr) = 0;
@@ -41,9 +49,12 @@ public:
   virtual bool send_firmware(const uint8_t *buf, size_t len) = 0;
 
   /* `txd` is the 8-dword descriptor with TX_BYTES, PKT_FMT and the
-   * type/subtype copy left to the bus. False: no room, poll() and retry. */
+   * type/subtype copy left to the bus. False: no room, poll() and retry.
+   * `tag` comes back in on_tx_done. */
   virtual bool send_frame(const uint32_t txd[8], const uint8_t *frame,
-                          size_t len) = 0;
+                          size_t len, uint32_t tag) = 0;
+  /* Every frame the chip gives back, from inside poll(). */
+  std::function<void(const TxDone &)> on_tx_done;
   /* Frames handed over and not yet given back by the chip. */
   virtual size_t frames_in_flight() const = 0;
 
@@ -66,6 +77,8 @@ public:
   bool wait(uint32_t addr, uint32_t mask, uint32_t want, int timeout_ms);
 };
 
+/* Orders memory the device reads against the register write that follows. */
+void dma_barrier();
 int64_t now_us();
 void sleep_us(int64_t us);
 void log(char level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));

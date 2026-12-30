@@ -232,7 +232,10 @@ Hi3519DV500 board), all figures 2000-frame bursts at 500 fps unless noted:
 TX to an external-antenna RTL8832CU witness 77–92% across CCK/OFDM/HT on
 ch 6 and 97–98% on ch 36 at 20 and 40 MHz (the ch 36 MCS7/20 cell read
 76–90% later the same day on the same binary, MCS0/4 unmoved, cause not
-isolated — 97% is that pairing's best, not its level); RX from an RTL8812BU 97–100%
+isolated — 97% is that pairing's best, not its level; with the board's
+temperature held and the module's thermal meter flat, one witness read
+every burst high while a second swung widely on the same bursts,
+`docs/rtl8733b.md`); RX from an RTL8812BU 97–100%
 (MCS7/20 88% on ch 6, MCS7/40 79% on ch 36) with zero malformed aggregates;
 max-duty bursts of 20 000 frames complete with zero failed submissions at
 ~4.0 k fps (6M, PHY-limited, the gate back-pressuring) and ~8.5 k fps
@@ -243,7 +246,8 @@ after a SIGKILLed one takes the "MAC found powered" path (card-disable, then
 the normal flow) and delivers inside the clean-start band: 98.9% against
 98.6% over three rounds (`tests/sdio_unclean_exit.sh`); so do sessions
 after a kill mid-flood (`KILL=tx`) and after kills timed into power-on, the
-firmware download and the PHY tables (`KILL=early`), 2000/2000 each.
+firmware download and the PHY tables (`KILL=early`), 2000/2000 each; kills
+swept through the download alone recover the same way.
 
 On-air throughput at zero gap (`tests/sdio_bench_onair.sh`, SDR occupancy)
 is within a few percent of the USB sibling on the same board at 20 MHz; the
@@ -272,18 +276,44 @@ atomic` per frame) and a zero-gap flood ends in a kernel panic
 cannot reach: it stays down until someone power-cycles it.
 
 **The BL-M8733BS2 on that board is ~20 dB weaker than the USB module beside
-it, both directions** (RSSI readings in `docs/rtl8733b.md`). Reciprocal, so
-the antenna or its feed. Its MCS7 cells sit near a cliff; do not chase
+it, both directions** (RSSI readings in `docs/rtl8733b.md`). Reciprocal, which
+points at the antenna or its feed; neither was inspected. The vendor driver on the same module reaches a
+witness within 1–2 dB of devourer, and its receive level in dBm is
+devourer's reading less 110 to a dB. Its MCS7 cells sit near a cliff; do not chase
 their swings in the code.
+
+The vendor control on this bus is `tests/sdio_vendor_sta_onair.sh`: the
+vendor driver as an associated station of a devourer access point, then
+devourer in the same acknowledged shape and frame length (`AP_HT=1` for
+an HT rate). On the same queue the two are level. Devourer's default is
+not the vendor's queue: a station's data rides best-effort with its TXOP,
+injected data rides MGMT unless `data_on_be` is set. MGMT is the right
+default all the same — unacknowledged, best-effort's exponential backoff
+costs far more than the TXOP gives; contended, three runs did not tell
+the two queues apart (tables in `docs/rtl8733b.md`).
+
+**The TBTT hold time is zero unless a beacon is armed** (`init_edca`,
+`disable_beacon_locked`). The beacon function stays on for the TSF, and
+with the vendor's 3.2 ms hold the MAC withholds every queue for that long
+after each TBTT of the idle 100 TU timer: a hole in every flood, a few
+percent of airtime, on both buses and both queues. `StartBeacon` writes
+its own hold. The vendor's associated station runs the vendor word
+without the hole, and not because of a register: the station's values put
+onto devourer one at a time leave the hole in (list in
+`docs/rtl8733b.md`), so it is state the vendor's firmware holds for an
+associated station. Monitor-mode figures still have no vendor counterpart.
 
 Bus timing against that USB module, same board (`tests/sdio_usb_timing.sh`;
 the figures are the table in `docs/timing-accuracy.md` "One die on USB and
 on SDIO"): a live register read and an idle-channel `ReadTsf` are several
 times cheaper over SDIO, but under an RX flood the SDIO read queues behind
-the receive transfers and its tail becomes USB's, while USB's barely moves.
+the receive transfers and its median more than doubles, while USB's barely
+moves.
 Submit-to-air is the same on both. On SDIO `ReadTsf` throws when the
-transport's error count moves during the read, since a refused CMD53 reads
-as zeros rather than failing.
+calling thread's own transfer-error count moves during the read
+(`ITransport::io_errors_thread`), since a refused CMD53 reads as zeros
+rather than failing; a failure the RX loop has on its thread meanwhile is
+not counted against the read.
 
 That USB module doubles as the USB-path regression on the same host: probe
 green with the USB queue profile, TX MCS0/20 96–98% at both witnesses, RX
@@ -294,10 +324,13 @@ positions, so a link comparison and not a bus one.
 A-MPDU, the retry limit and a hardware-ACK peer, the CCA gates and
 `FastRetune` were each run over SDIO beside the USB module and agree with
 it (`tests/sdio_features_onair.sh`; table in `docs/rtl8733b.md` "RTL8733BS
-over SDIO"). 10 MHz narrowband delivers over SDIO on ch 149; it has no USB
-cell beside it there. Not
-exercised on this bus: CCX TX reports, UHS timing, and any vendor-driver
-control — the vendor's monitor injection panics that kernel.
+over SDIO"). Three more cells have a row each in that table, one run per
+cell: per-frame CCX `tx.report` (`ccx`) matches USB; the TX-power offset
+(`pwr`) moves the level at an SDR by the same step on both buses until the
+SDIO module's burst nears the SDR's floor; the 10 MHz cell on ch 36
+delivers a few points less over SDIO than over USB at MCS7. Not exercised
+on this bus: UHS timing, which that board's slot cannot run (3.3 V,
+50 MHz).
 
 ## Admission contract
 
@@ -403,7 +436,7 @@ untouched) and fall back to the full path.
 
 ## Not ported
 
-Beacons and every TSF write (`ReadTsf` alone is ported), `FastSetBandwidth`, the flat-index / per-rate-diff TX-power knobs
+`FastSetBandwidth`, the flat-index / per-rate-diff TX-power knobs
 (`SetTxPowerIndexOverride`, `SetTxPowerRateDiffs`, `ReApplyTxPower` — only the
 relative `SetTxPowerOffsetQdb` is ported) and `rx.path` per-chain telemetry.
 These inherit `IRadio`'s not-ported defaults (`false`, `0`, or a full-path
@@ -427,6 +460,68 @@ The TX-power knobs are the exceptions to the silent-default rule:
   unported — a knob that looks granted, in the PR that exists to abolish them.
   `SetTxPowerRateDiffs` needs no such override: its `false` return already says
   it.
+
+## Beacon and TSF
+
+Ported on both buses: `WriteTsf`, `StartBeacon` / `UpdateBeaconPayload` /
+`StopBeacon`, `SetBeaconBackoff`, and the three steers. One RTL8733BS and one
+RTL8733BU on the Hi3519DV500 board, ch 149, an Archer T3U witness reading
+each beacon's arrival TSF and its timestamp field
+(`beacon_update_probe` with `BCN_ANY=1`, `beacon_steer_check`); no second
+unit of either, no SDR.
+
+**The beacon is a plain frame on the beacon queue, not a halmac
+reserved-page download.** `download_beacon_locked` is the vendor's
+`send_beacon`: W1C `BCN_VALID` (0x020a[0]), one management descriptor with
+QSEL 0x10 and the MPDU written like any frame, poll for the bit. halmac's
+`dl_rsvd_page_87xx` masks the queue around the write (ENSWBCN on,
+`EN_BCNQ_DL` off): the bytes land, `BCN_VALID` sets, and nothing is queued -
+`REG_TXPKT_EMPTY[11]` stays "empty" and every TBTT raises `TXBCN0ERR`
+(HISR0[26]) with no frame on air. That bit, and `TXBCN0OK` (HISR0[25]),
+are the two to read first if a beacon stops airing. The arm sequence is the
+vendor's AP-mode port-0 set (`set_opmode_port0`, `beacon_function_enable`,
+`ResumeTxBeacon`) without its TSF reset; `StopBeacon` reverses it and puts
+`REG_RD_CTRL+1` back.
+
+- On air: 159-160 beacons in 160 intervals on each bus, 10 of 10
+  `UpdateBeaconPayload` swaps seen, none torn; one SDIO run lost 1 beacon.
+- **Only a beacon-typed frame airs once per TBTT.** A probe request
+  (FC 0x40, broadcast, retry limit 0) armed the same way aired about 24
+  times back to back for 3.6 ms every interval, on both buses. The count
+  follows the TBTT hold time (0x0541: 0x80 gives 24, 0x10 about 2.6, 0x04
+  fewer than one), not ATIM or the retry field. `timesync`'s hardware-beacon
+  uplink therefore needs `DEVOURER_TSYNC_UPLINK_BEACON=1` on this part.
+- The timestamp field is stamped at egress: it follows the random backoff
+  in 9 us steps over 0..15 slots, and arrival minus timestamp at the
+  witness has sd 23-29 us where the arrival phase alone has 54. With
+  `SetBeaconBackoff(false)` (BCNTCFG contention exponents 4/4 -> 0/0) every
+  beacon is stamped 28 us after its TBTT and 10 consecutive arrivals span
+  19-24 us.
+- `WriteTsf` and the fine steer both move the TBTT with the counter
+  (-5000 us asked: the arrival phase and the timestamp field both stepped,
+  4 of 4 on each bus).
+- **The fine steer makes up for its own read-to-write time**
+  (`shift_tsf_locked`). A plain read-modify-write came out short by
+  145.1 us on SDIO (sd 1.3) and 355.6 us on USB (sd 6.6) over 40
+  corrections each, i.e. four register transfers: the counter loads on the
+  high-word write. With the host-clock correction the same 40 read +7.1 us
+  (sd 1.3, 5..10) on SDIO and +38.1 us (sd 3.7, 27..49) on USB. That is
+  with no RX loop. Beside one, a closed timing-advance loop settles off the
+  slot boundary by more than that (figures in `docs/timing-accuracy.md`):
+  on USB every register transfer costs about twice as much while the RX
+  loop runs.
+- `PinBeaconTbtt` holds whole TU only: the write that puts the counter back
+  carries its sub-TU part into the TBTT, so a 97400 us pin sits at 97280 and
+  that is what the call returns. Each pin moved the clock by +31 and +62..67
+  us (SDIO) and +45 and +68..91 us (USB) in two sessions, the second with
+  the board at 94 C, and on USB a pin landed one TU short in 1 of 12 and
+  1 of 4.
+- `AdjustBeaconTiming(-5000)` (one interval at 95 TU): the timestamp field
+  moved -5120 us and the arrival phase -5194..-5231, on both buses. The
+  88-103 us between the two is not explained.
+
+Not measured: injected data frames while a beacon is armed, a station
+associating to it, and `hw_injected_mgmt_txtsf`.
 
 ## Carrier-sense gates
 

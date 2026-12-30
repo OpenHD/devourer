@@ -249,6 +249,22 @@ Jaguar1 (shared `PhyTableLoader`).
   bisected on the 8822C only) at 358 frames, then every bulk-OUT timed out;
   with `0xFF`, 4000/4000 clean and `LLT[1937] = 0` by the end of the run.
   The 8821C and the PCIe 8821CE ride the same constant and are unverified.
+- **The TBTT hold time is zero unless a beacon is armed** (`WLAN_TBTT_TIME`
+  in `init_edca_cfg`; `StartBeacon` writes the vendor's 3.2 ms into `0x0541`,
+  `disable_beacon_locked` zeroes it). The beacon function is on from bring-up
+  at the reset 100 TU, and with the vendor's hold time the MAC withholds
+  every queue for that long after each TBTT, beacon or none. On an 8812BU
+  flooding 48M at zero gap: 37 pauses of 3.25–3.5 ms, 102 ms apart, in 4 s
+  with the vendor word, none with zero; SDR throughput 51.2–53.6 against
+  52.9–55.4 Mbps across the three README bands, same session. With a beacon
+  armed the register is what it was: the payload-update cell, five fine
+  steers, a hardware-beacon `timesync` master (two slaves locked at
+  1.3-1.4 us RMS), the payload-update cell on 10 and 5 MHz bring-ups (30/30
+  updates; one beacon of 359 missed at 10 MHz, none at 5) and the station
+  cell's downlink half (`tests/realtek_station_onair.sh`, 4 of 4 verdicts)
+  ran with the change. A station arm does not sync the TSF to its access
+  point, so the hold time never sat behind that access point's beacons. The 8821C and the PCIe parts ride the
+  same constant and are unmeasured.
 - **An 8812BU register write can store something else, with no error**: what the
   control transfer before it carried (a read's answer, another write's value).
   Measured with traffic: 1466 of 801 940 writes on the receiving end, 14 of

@@ -8,6 +8,7 @@
 #
 #   bash tests/beacon_update_check.sh
 #   CELLS="j2-8812bu:0x2357:0x012d" N_UPDATES=50 bash tests/beacon_update_check.sh
+#   NB_BW=10 ... (or 5) brings both ends up narrowband.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
@@ -18,9 +19,11 @@ OUT=${OUT:-/tmp/beacon_update}
 CELLS=${CELLS:-"j1-8812au:0x0bda:0x8812 j2-8812bu:0x2357:0x012d j3-8822cu:0x0bda:0xc812"}
 
 # -f, not -x: the comm name truncates at 15 chars ("beacon_update_p"), so an
-# exact-name pkill never matches. Killed TX probes leave the chip beaconing
+# exact-name pkill never matches. Anchored at the start of the command line,
+# so it matches the probe itself and not a shell (or the sudo around it)
+# whose arguments merely name it. Killed TX probes leave the chip beaconing
 # (no StopBeacon ran) — witness cells only, TX cells run to completion.
-cleanup(){ sudo pkill -9 -f 'build/beacon_update_probe' 2>/dev/null; return 0; }
+cleanup(){ sudo pkill -9 -f '^\./build/beacon_update_probe' 2>/dev/null; return 0; }
 trap cleanup EXIT
 mkdir -p "$OUT"
 
@@ -40,11 +43,11 @@ for cell in $CELLS; do
   echo
   echo "==== cell $name (TX $vid:$pid, ch$CH, $N_UPDATES updates x $K_INTERVALS intervals) ===="
   cleanup; sleep 1
-  sudo env MODE=rx DEVOURER_VID=$WIT_VID DEVOURER_PID=$WIT_PID DEVOURER_CHANNEL=$CH \
+  sudo env MODE=rx NB_BW=${NB_BW:-} DEVOURER_VID=$WIT_VID DEVOURER_PID=$WIT_PID DEVOURER_CHANNEL=$CH \
       DEVOURER_LOG_LEVEL=warn \
       ./build/beacon_update_probe $((TX_SECS + 10)) >"$OUT/wit_$name.jsonl" 2>"$OUT/wit_$name.err" &
   sleep 6   # witness bring-up
-  sudo env DEVOURER_VID=$vid DEVOURER_PID=$pid DEVOURER_CHANNEL=$CH \
+  sudo env NB_BW=${NB_BW:-} DEVOURER_VID=$vid DEVOURER_PID=$pid DEVOURER_CHANNEL=$CH \
       DEVOURER_LOG_LEVEL=warn \
       ./build/beacon_update_probe "$N_UPDATES" "$K_INTERVALS" \
       >"$OUT/tx_$name.jsonl" 2>"$OUT/tx_$name.err"

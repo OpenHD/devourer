@@ -261,23 +261,20 @@ private:
   std::atomic<int> _tx_last_rc{0};
   std::atomic<bool> _tx_last_timeout{false};
 
-  /* Async-TX completions must be reaped by libusb_handle_events or the kernel
-   * URB queue fills, submits start failing, and TX throughput collapses (the
-   * Jaguar1 issue #240: its send path is tx_async and a TX-only session has no
-   * other event pump). We reap in the CALLER's thread — each tx_async drains
-   * completed transfers before submitting the next — rather than a background
-   * pump thread, which would race the caller-owned libusb teardown (an earlier
-   * attempt crashed on a usbi_mutex assertion). _tx_inflight tracks
-   * submitted-but-not-yet-reaped transfers so the destructor can drain them
-   * before the device handle / context go away, and so a soft cap can throttle
-   * over-submission. */
+  // The asynchronous bulk-IN loop services the same libusb context as
+  // bulk-OUT. While it runs, a second event poll on every TX packet
+  // contends with its reader. TX-only sessions still need a caller-side
+  // pump (issue #240). This is a hint, never a lifetime or shutdown fence.
+  std::atomic<bool> _rx_pumping{false};
+
+  // Track submitted transfers until the callback has released all storage.
+  // The sender's soft cap and the teardown drain apply in both modes.
   std::atomic<int> _tx_inflight{0};
 
   /* Submitted-but-not-yet-completed transfers, so quiesce_tx can cancel them
    * by handle. transfer_callback removes its own entry, and it runs on
-   * whichever thread pumped the event — the submitting one, or another
-   * tx_async caller under DEVOURER_TX_THREADS. Never hold _tx_mu across a
-   * libusb_handle_events call: the callback re-enters and takes it. */
+   * whichever thread pumped the event, including the RX reader. Never hold
+   * _tx_mu across libusb_handle_events: the callback takes it. */
   std::mutex _tx_mu;
   std::vector<libusb_transfer *> _tx_live;
 

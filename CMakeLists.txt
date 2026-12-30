@@ -1458,6 +1458,18 @@ target_link_libraries(TxQuiesceSelftest PRIVATE devourer PkgConfig::libusb)
 
 add_test(NAME tx_quiesce_seam COMMAND TxQuiesceSelftest)
 
+# GNU ld --wrap intercepts references from the static transport object.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+    add_executable(UsbTxCompletionSelftest tests/usb_tx_completion_selftest.cpp)
+    target_link_libraries(UsbTxCompletionSelftest PRIVATE devourer PkgConfig::libusb)
+    foreach(fn get_device get_device_speed get_device_descriptor clear_halt
+               control_transfer submit_transfer cancel_transfer handle_events_timeout_completed)
+        target_link_options(UsbTxCompletionSelftest PRIVATE "-Wl,--wrap=libusb_${fn}")
+    endforeach()
+    add_test(NAME usb_tx_completion COMMAND UsbTxCompletionSelftest)
+    set_tests_properties(usb_tx_completion PROPERTIES TIMEOUT 10)
+endif()
+
 if(DEVOURER_JAGUAR1)
     add_executable(Jaguar1TxPowerWriteSelftest tests/jaguar1_txpower_write_selftest.cpp)
     target_link_libraries(Jaguar1TxPowerWriteSelftest PRIVATE devourer PkgConfig::libusb)

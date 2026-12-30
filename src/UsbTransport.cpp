@@ -873,6 +873,7 @@ void UsbTransport::rx_loop(
     sh.min_armed.store(a0, std::memory_order_relaxed);
   }
   auto last_ring = std::chrono::steady_clock::now();
+  _rx_pumping.store(true, std::memory_order_relaxed);
   while (!should_stop() && sh.active > 0 &&
          !sh.dead.load(std::memory_order_relaxed)) {
     const unsigned cap = _rx_max_wait_us.load(std::memory_order_relaxed);
@@ -920,6 +921,7 @@ void UsbTransport::rx_loop(
       }
     }
   }
+  _rx_pumping.store(false, std::memory_order_relaxed);
   /* Close parking BEFORE the cancel pass (under pool_mu, so no consumer
    * re-arm is mid-submit), then retire the parked URBs: they are not in
    * flight, cancel would be a no-op on them, and the active-drain below would
@@ -1236,31 +1238,26 @@ void UsbTransport::quiesce_tx() {
 bool UsbTransport::tx_async(uint8_t tx_ep, uint8_t *packet, size_t length,
                             unsigned timeout_ms) {
   flush_writes();
-  /* Reap completed async-TX transfers before submitting the next one — in the
-   * caller's own thread, so there is no background pump to race libusb
-   * teardown. A non-blocking handle_events (timeout 0) processes every ready
-   * completion, freeing those transfers and draining the kernel URB queue so
-   * this submit doesn't fail with a full queue. This is what the vendor driver
-   * gets for free from the kernel USB core; without it the queue fills, submits
-   * fail, and TX collapses (issue #240). If the in-flight depth is already high
-   * (a fast caller outrunning the air), block briefly to reap — bounded
-   * backpressure that also caps latency. */
-  /* Refused before the pump below, so a late send can't re-enter libusb after
-   * teardown has begun. Counts as neither submitted nor failed: a frame handed
-   * to us after we were told to stop is not a drop. */
   if (_tx_shutdown.load(std::memory_order_acquire))
     return false;
-  {
+
+  // No background thread. In TX-only and synchronous-RX sessions the
+  // submitting thread must reap completed URBs or the kernel queue fills.
+  // The asynchronous RX loop already polls this context, even with no
+  // incoming frames. Avoid competing with it on a shallow queue. Once
+  // a burst has eight outstanding transfers, help it drain ready work
+  // before the sender runs out of slots. This is not a submission limit.
+  constexpr int kAssistDepth = 8;
+  if (!_rx_pumping.load(std::memory_order_relaxed) ||
+      _tx_inflight.load(std::memory_order_relaxed) >= kAssistDepth) {
     struct timeval zero {0, 0};
     libusb_handle_events_timeout_completed(_ctx, &zero, nullptr);
-    /* Soft cap: keep at most kMaxInflight transfers pending. Beyond it, wait
-     * for completions rather than pile onto the kernel queue. */
-    constexpr int kMaxInflight = 256;
-    while (_tx_inflight.load(std::memory_order_relaxed) >= kMaxInflight) {
-      struct timeval tv {0, 2000};
-      if (libusb_handle_events_timeout_completed(_ctx, &tv, nullptr) != 0)
-        break; /* don't spin forever on a libusb error */
-    }
+  }
+  constexpr int kMaxInflight = 256;
+  while (_tx_inflight.load(std::memory_order_relaxed) >= kMaxInflight) {
+    struct timeval tv {0, 2000};
+    if (libusb_handle_events_timeout_completed(_ctx, &tv, nullptr) != 0)
+      break; /* don't spin forever on a libusb error */
   }
 
   libusb_transfer *transfer = libusb_alloc_transfer(0);

@@ -126,6 +126,11 @@ int main(int argc, char** argv) {
   uint8_t ch = 36;
   if (const char* c = std::getenv("DEVOURER_CHANNEL")) ch = (uint8_t)atoi(c);
   const int interval_tu = 100;
+  // NB_BW=5|10: bring both ends up narrowband (the beacon then airs there).
+  ChannelWidth_t width = CHANNEL_WIDTH_20;
+  if (const char* nb = std::getenv("NB_BW"))
+    width = atoi(nb) == 5 ? CHANNEL_WIDTH_5
+          : atoi(nb) == 10 ? CHANNEL_WIDTH_10 : CHANNEL_WIDTH_20;
 
   auto logger = std::make_shared<Logger>();
   apply_logging_env(*logger);
@@ -138,16 +143,31 @@ int main(int argc, char** argv) {
     auto cb = [](const Packet& p) {
       if (p.RxAtrib.crc_err) return;
       uint32_t ver = 0; bool crc_ok = false;
-      if (!parse_beacon(p.Data.data(), p.Data.size(), &ver, &crc_ok)) return;
+      if (!parse_beacon(p.Data.data(), p.Data.size(), &ver, &crc_ok)) {
+        /* BCN_ANY=1: also log a canonical-SA beacon that carries no grant-map
+         * IE (the steer and TBTT masters air a bare one), as version 0. */
+        static const bool any = [] {
+          const char* a = std::getenv("BCN_ANY");
+          return a && *a && std::strcmp(a, "0") != 0;
+        }();
+        if (!any || p.Data.size() < 36 || p.Data[0] != 0x80 ||
+            std::memcmp(p.Data.data() + 10, kSa, 6) != 0)
+          return;
+        crc_ok = true;
+      }
       uint16_t seq = (uint16_t)((p.Data[22] | (p.Data[23] << 8)) >> 4);
+      /* bts: low word of the beacon's own timestamp field, the transmitter's
+       * TSF as its MAC stamped it. */
+      const uint32_t bts = (uint32_t)p.Data[24] | ((uint32_t)p.Data[25] << 8) |
+                           ((uint32_t)p.Data[26] << 16) | ((uint32_t)p.Data[27] << 24);
       ++g_rx;
-      printf("{\"ev\":\"bcn.rx\",\"seq\":%u,\"tsfl\":%u,\"ver\":%u,"
+      printf("{\"ev\":\"bcn.rx\",\"seq\":%u,\"tsfl\":%u,\"bts\":%u,\"ver\":%u,"
              "\"crc_ok\":%s,\"host_ns\":%lld}\n",
-             seq, p.RxAtrib.tsfl, ver, crc_ok ? "true" : "false",
+             seq, p.RxAtrib.tsfl, bts, ver, crc_ok ? "true" : "false",
              (long long)host_ns());
       fflush(stdout);
     };
-    std::thread rx([&] { dev->Init(cb, SelectedChannel{ch, 0, CHANNEL_WIDTH_20}); });
+    std::thread rx([&] { dev->Init(cb, SelectedChannel{ch, 0, width}); });
     std::this_thread::sleep_for(std::chrono::seconds(secs));
     fprintf(stderr, "beacon_update_probe(rx): %llu beacons\n",
             (unsigned long long)g_rx.load());
@@ -156,7 +176,7 @@ int main(int argc, char** argv) {
 
   int n_updates = argc > 1 ? atoi(argv[1]) : 30;
   int k_intervals = argc > 2 ? atoi(argv[2]) : 10;
-  dev->InitWrite(SelectedChannel{ch, 0, CHANNEL_WIDTH_20});
+  dev->InitWrite(SelectedChannel{ch, 0, width});
   std::this_thread::sleep_for(std::chrono::seconds(2));
   dev->SetCcaMode(true);
 

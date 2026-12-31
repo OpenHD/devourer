@@ -46,7 +46,7 @@ option(DEVOURER_KESTREL_8852C "RTL8852CU / 8832CU (Kestrel 11ax, G6)"           
 # rtlwifi-style own-bit descriptor DMA, a different engine.
 # OFF by default — libusb-only builds are bit-identical.
 option(DEVOURER_PCIE          "PCIe transport via vfio-pci, or for the RTL8822CE without an IOMMU (Linux; RTL8821CE, RTL8822BE, RTL8822CE, RTL8852BE, RTL8852CE)"  OFF)
-option(DEVOURER_SDIO          "SDIO transport via the devourer_sdio kernel shim (Linux; RTL8733BS)"  OFF)
+option(DEVOURER_SDIO          "SDIO transport via the devourer_sdio kernel shim (Linux; RTL8733BS, RTL8821CS)"  OFF)
 # MediaTek MT7612U / MT7662U — the first non-Realtek part. Compiles the
 # src/mt7612u subtree (its own C++ library with a C ABI, landed unwired in #412)
 # into libdevourer along with Mt7612uRadio, the IRadio backend WiFiDriver
@@ -135,10 +135,11 @@ if(DEVOURER_SDIO)
     if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
         message(FATAL_ERROR "DEVOURER_SDIO=ON requires Linux (the devourer_sdio shim).")
     endif()
-    if(NOT DEVOURER_8733B)
+    if(NOT DEVOURER_8733B AND NOT DEVOURER_JAGUAR2_8821C)
         message(FATAL_ERROR
-            "DEVOURER_SDIO=ON requires DEVOURER_8733B=ON: the RTL8733BS is the "
-            "only part with an SDIO path, and it rides the RTL8733B HAL.")
+            "DEVOURER_SDIO=ON requires DEVOURER_8733B=ON or "
+            "DEVOURER_JAGUAR2_8821C=ON: the RTL8733BS and the RTL8821CS are "
+            "the parts with an SDIO path.")
     endif()
 endif()
 if(DEVOURER_PCIE)
@@ -1559,6 +1560,15 @@ target_link_libraries(AckResponderSelftest PRIVATE devourer PkgConfig::libusb)
 
 add_test(NAME ack_responder_recipe COMMAND AckResponderSelftest)
 
+# Headless guards for the primary position -> baseband sub-channel value
+# both Jaguar2 dies write, and the RTL8821CS TX page accounting (pure header,
+# so it runs whether or not DEVOURER_SDIO builds the transport).
+if(DEVOURER_JAGUAR2_8822B OR DEVOURER_JAGUAR2_8821C)
+    add_executable(Jaguar2WideSdioSelftest tests/jaguar2_wide_sdio_selftest.cpp)
+    target_link_libraries(Jaguar2WideSdioSelftest PRIVATE devourer PkgConfig::libusb)
+    add_test(NAME jaguar2_wide_sdio COMMAND Jaguar2WideSdioSelftest)
+endif()
+
 # Headless guard for what Jaguar2 writes again and again on its own (DIG's
 # counter reset and gain, the 8822B thermal tracker): a register write that
 # stores something else must not reach the bits outside the bytes meant
@@ -1595,6 +1605,13 @@ endif()
 
 # Headless guard for the Realtek station arm (src/StationArm.h over the
 # AckResponder.h station recipe) - the Jaguar1/2/3 half of
+# Closed-loop CFO tracker (src/CfoTracker.h): the control law against a model of
+# a crystal pair, and its thread. Header only, for every build that has a user.
+add_executable(CfoTrackerSelftest tests/cfo_tracker_selftest.cpp)
+target_link_libraries(CfoTrackerSelftest PRIVATE devourer)
+target_include_directories(CfoTrackerSelftest PRIVATE src)
+add_test(NAME cfo_tracker COMMAND CfoTrackerSelftest)
+
 # IRadio::SetStationIdentity: the exact registers armed and restored, every
 # refusal writing nothing, and readback catching a write that did not land.
 # Built only when a backend that uses it is. Silicon behaviour is on-air only:
@@ -2259,6 +2276,11 @@ if(DEVOURER_JAGUAR3_8822C)
     target_link_libraries(Jaguar3Trim8822cSelftest PRIVATE devourer PkgConfig::libusb)
     target_include_directories(Jaguar3Trim8822cSelftest PRIVATE src)
     add_test(NAME jaguar3_trim_8822c COMMAND Jaguar3Trim8822cSelftest)
+    # RTL8822C: the RX DC-offset calibration at the end of the bring-up.
+    add_executable(Jaguar3RxDcCalSelftest tests/jaguar3_rx_dc_cal_selftest.cpp)
+    target_link_libraries(Jaguar3RxDcCalSelftest PRIVATE devourer PkgConfig::libusb)
+    target_include_directories(Jaguar3RxDcCalSelftest PRIVATE src)
+    add_test(NAME jaguar3_rx_dc_cal COMMAND Jaguar3RxDcCalSelftest)
 endif()
 
 # The H2C mailboxes of both generations on a fake transport: a box the firmware

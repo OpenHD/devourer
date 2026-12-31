@@ -25,6 +25,11 @@ public:
              ChipVariant variant = ChipVariant::C8822B,
              const devourer::DeviceConfig &cfg = {});
 
+  /* API primary_ch_idx (the primary's position in the wide channel: 40 MHz
+   * 1 lower / 2 upper, 80 MHz 1..4 lowest..highest) -> the value the
+   * baseband's sub-channel field takes. bw: 1 = 40 MHz, 2 = 80 MHz. */
+  static uint8_t bb_sub_channel(uint8_t bw, uint8_t primary_ch_idx);
+
   /* Card-enable power sequence (card-disable -> card-emulation -> active),
    * transcribed from halmac card_en_flow_8822b (USB/ALL entries). Runs
    * power_off() first so the MAC is reset from any prior (kernel-left) state. */
@@ -329,6 +334,7 @@ private:
   /* BB/AGC table writer: phydm delay opcodes (0xfe..0xf9) else a full-dword BB
    * register write, +1us settle (odm_config_bb_phy_8812a pattern). */
   void bb_write(uint32_t addr, uint32_t value);
+  void table_write_settle();
   /* RF table writer: Jaguar 3-wire LSSI write (rA/rB_LSSIWrite_Jaguar 0xC90 /
    * 0xE90) — data = (addr<<20)|(val&0xfffff), masked to 28 bits. path: 0=A,1=B. */
   void rf_write(uint8_t path, uint32_t addr, uint32_t value);
@@ -341,6 +347,21 @@ private:
   void bb_update(uint16_t reg, uint32_t mask, uint32_t value,
                  bool always = false);
   void rf_put(uint8_t path, uint32_t addr, uint32_t value);
+
+public:
+  /* The 6-bit crystal trim, 0x24[30:25] and 0x28[6:1]: each a byte of its own
+   * (0x27, 0x28), written as one and read back, because the CFO tracker
+   * writes it while traffic runs (see `put`) and the rest of those two words
+   * is the chip's clock. Caller holds _reg_mu. */
+  int read_crystal_cap() { return (_device.rtw_read8(0x0027) >> 1) & 0x3F; }
+  bool write_crystal_cap(uint8_t cap);
+  /* The code the crystal is at, for a loop that measures before it writes. On
+   * a chip whose trim is not in use yet the fields say nothing about it and
+   * the first write would make it jump, so that starts from the factory code,
+   * as the vendor's bring-up does. -1: a write did not take. */
+  int take_crystal_cap(uint8_t factory);
+
+private:
   /* phydm_rfe_ifem 2.4G/5G antenna-switch pins (rfe_type 0 path). */
   void rfe_ifem(uint8_t channel);
   /* phydm_igi_toggle_8822b: toggle 0xc50/0xe50 IGI to enter RX mode. */

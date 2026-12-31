@@ -21,6 +21,7 @@
 #include "ChipVariant.h"
 #include "Jaguar2Calibration.h"
 #include "LaCapture.h"
+#include "SdioTxGate8821c.h"
 
 /* RtlJaguar2Device is the orchestrator for the Realtek "Jaguar2" 802.11ac family
  * — RTL8822BU (chip 8822B, 2T2R, USB). It is the Jaguar2 sibling of
@@ -73,6 +74,12 @@ public:
   bool send_packet(const uint8_t *packet, size_t length) override;
   /* DEVOURER_TX_DATA_BE endpoint routing (RtlJaguar2Device.cpp). */
   uint8_t tx_ep_for(const uint8_t *txdesc) const;
+  /* SDIO host-side TX admission (src/jaguar2/SdioTxGate8821c.h). */
+  bool sdio_tx_admit_locked(uint8_t qsel, size_t block_bytes);
+  std::mutex _sdio_tx_mu;
+  jaguar2::SdioFreeSpace8821c _sdio_fs{}; /* under _sdio_tx_mu */
+  std::atomic<unsigned> _sdio_tx_full{0};
+  std::atomic<uint64_t> _sdio_tx_submits{0};
   bool ac_queue_ok() const;
   void apply_ac_tx_queue_knobs();
   /* Batch TX with USB aggregation (IRadio contract): with
@@ -290,8 +297,12 @@ private:
   devourer::RxPathActivityAccumulator _rxpaths;
   Logger_t _logger;
   jaguar2::ChipVariant _variant;
-  int _xtal_cap = -1; /* current crystal-cap code (SetXtalCap) */
-  devourer::CfoTracker _cfo; /* closed-loop CFO tracker (DEVOURER_CFO_TRACK) */
+  /* current crystal-cap code (SetXtalCap, the CFO tracker's thread) */
+  std::atomic<int> _xtal_cap{-1};
+  uint8_t xtal_cap_factory(); /* EFUSE 0xB9, 0x20 where unprogrammed */
+  /* Closed-loop CFO tracker (DEVOURER_CFO_TRACK), one per RX loop. */
+  std::optional<devourer::CfoTracker> _cfo;
+  void cfo_tick(); /* on the CfoTrackThread */
   jaguar2::HalJaguar2 _hal;
   /* Lazy LA-mode capture helper (la_capture). */
   std::unique_ptr<devourer::LaCapture> _la;

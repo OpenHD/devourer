@@ -108,7 +108,7 @@ void RtlJaguar2Device::bring_up(SelectedChannel channel) {
    * cut-independent 8821C write both run here, ahead of power_on(). A timed-
    * out MDIO row is retried once as a whole table; rtw88 only warns on it. */
   _pcie_quiesced = false; /* a new session re-arms the chip; teardown must run again */
-  if (!_device.is_usb()) {
+  if (!_device.is_usb() && !_device.is_sdio()) {
     _hal.read_chip_version();
     if (!_macinit.pcie_phy_cfg(_hal.chip_version().cut) &&
         !_macinit.pcie_phy_cfg(_hal.chip_version().cut))
@@ -145,6 +145,8 @@ void RtlJaguar2Device::bring_up(SelectedChannel channel) {
   _fw.set_rsvd_boundary(_macinit.rsvd_boundary());
   if (_device.is_usb())
     _macinit.init_usb_cfg(); /* PCIe RX = the BD ring, no RX-DMA agg cfg */
+  else if (_device.is_sdio())
+    _macinit.init_sdio_cfg();
   _macinit.enable_bb_rf(true);
   _logger->info("RtlJaguar2Device: MAC cfg + BB/RF enabled");
 
@@ -678,7 +680,7 @@ void RtlJaguar2Device::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
       while (!_dig_stop && !g_devourer_should_stop) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         /* A control-transfer read can race the async bulk-IN and throw under
-         * RX load (the same hazard the CFO tracker guards below). Uncaught on
+         * RX load (the CFO tracker below catches the same). Uncaught on
          * this thread it is std::terminate - it killed an 8812BU AP mid-way
          * through a 14-20 Mbit/s uplink. DIG is a tracking loop: a failed
          * tick is skipped, counted, and the next one re-reads everything. */
@@ -714,50 +716,34 @@ void RtlJaguar2Device::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
 
   _logger->info("RtlJaguar2Device: entering RX loop (ch={})", _channel.Channel);
 
-  /* Closed-loop CFO tracking on the receiver (#217): tick the controller on a
-   * ~2 s cadence from the RX loop. The crystal-cap fields (0x24[30:25] +
-   * 0x28[6:1]) are written READ-FREE from bases cached before the RX flood —
-   * a control-transfer read races the async bulk-IN and throws under load. */
-  uint32_t r24_base = 0, r28_base = 0;
-  bool cfo_ok = false;
+  /* Closed-loop CFO tracking on the receiver (#217), fed per frame below. The
+   * start value comes from the chip where the trim is in use already: it
+   * outlives a bring-up. */
+  std::optional<devourer::CfoTrackThread> cfo_thread;
   if (_cfg.tuning.cfo_track) {
+    _cfo.emplace(devourer::CfoTuning{
+        /* One code moved the tail by 3.7 at 5 MHz on an RTL8812BU (channel
+         * 100); the 8821C is not measured. The search is needed here too: from
+         * its factory code that card heard nothing of an RTL8822CE. */
+        .cap_max = 0x3f,
+        .raw_per_code_5mhz = _variant == jaguar2::ChipVariant::C8822B ? 5.0 : 0.0,
+        .search = true});
     try {
-      r24_base = _device.rtw_read<uint32_t>(0x0024) & ~0x7E000000u;
-      r28_base = _device.rtw_read<uint32_t>(0x0028) & ~0x0000007Eu;
-      cfo_ok = true;
+      std::lock_guard<std::mutex> lk(_reg_mu);
+      _xtal_cap = _hal.take_crystal_cap(xtal_cap_factory());
     } catch (...) {
-      _logger->info("Jaguar2 cfo.track: AFE base read failed — disabled");
+      _xtal_cap = -1;
     }
+    if (_xtal_cap < 0)
+      _logger->warn("Jaguar2 cfo.track: no answer from the crystal register, off");
+    cfo_thread.emplace([this] { cfo_tick(); });
   }
-  auto cfo_next = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-  auto cfo_tick = [&]() {
-    if (!cfo_ok || std::chrono::steady_clock::now() < cfo_next)
-      return;
-    cfo_next += std::chrono::seconds(2);
-    double avg_khz = 0;
-    const int cur = _xtal_cap < 0 ? 0x20 : _xtal_cap;
-    const int nc = _cfo.step(cur, 0x3f, &avg_khz); /* 6-bit on Jaguar2 */
-    DVR_DEBUG(_logger, "Jaguar2 cfo.track tick: cfo~{} (raw*2.5) cap=0x{:02x} {}",
-              static_cast<int>(avg_khz), cur, nc >= 0 ? "step" : "hold");
-    if (nc >= 0) {
-      try {
-        const uint32_t c = static_cast<uint32_t>(nc);
-        _device.rtw_write<uint32_t>(0x0024, r24_base | (c << 25));
-        _device.rtw_write<uint32_t>(0x0028, r28_base | (c << 1));
-        _xtal_cap = nc;
-        _logger->info("Jaguar2 cfo.track: cfo~{} (raw*2.5) xtal_cap=0x{:02x}",
-                      static_cast<int>(avg_khz), _xtal_cap);
-      } catch (...) {
-      }
-    }
-  };
 
   /* RX loop: async bulk-IN URB queue; walk the aggregated 8822B RX descriptors
    * per completion and hand each PSDU to the packet processor. */
   uint64_t frames = 0, reads = 0;
   long long parse_aborts = 0;
   auto on_data = [&](const uint8_t *data, int n) {
-    cfo_tick();
     if (++reads <= 8)
       _logger->info("Jaguar2 RX: completion #{} -> {} bytes", reads, n);
     uint32_t off = 0;
@@ -825,7 +811,7 @@ void RtlJaguar2Device::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
           /* cfo_tail lives only in the type1 layout; the 0 a CCK report leaves
            * would pull the tracker's average below its enable threshold. */
           if (_cfg.tuning.cfo_track && phy == PhyStsFill::Full)
-            _cfo.add(p.RxAtrib.cfo_tail); /* closed-loop CFO input (#217) */
+            _cfo->add(p.RxAtrib.cfo_tail); /* closed-loop CFO input (#217) */
         }
         _packetProcessor(p);
       }
@@ -845,6 +831,15 @@ void RtlJaguar2Device::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
   _device.bulk_read_async_loop(rx_urb_bytes, 8, on_data, [this]() -> bool {
     return _rx_stop || g_devourer_should_stop;
   });
+  if (cfo_thread) {
+    cfo_thread.reset();
+    if (const int home = _cfo->parting(); home >= 0) {
+      try {
+        SetXtalCap(home); /* it outlives this session */
+      } catch (...) { /* a gone chip */
+      }
+    }
+  }
   _logger->info("RtlJaguar2Device: RX loop exited ({} frames, {} reads)", frames,
                 reads);
 }
@@ -858,7 +853,7 @@ void RtlJaguar2Device::start_rx_loop(Action_ParsedRadioPacket packetProcessor, b
  * card-disable sequence is what stops the DMA engine, so it runs here after
  * the RX reap loop has returned. Idempotent; USB is untouched. */
 void RtlJaguar2Device::pcie_quiesce() {
-  if (_device.is_usb() || _pcie_quiesced || !_brought_up)
+  if (_device.is_usb() || _device.is_sdio() || _pcie_quiesced || !_brought_up)
     return;
   _rx_stop = true;
   for (int i = 0; i < 200 && _rx_running.load(); i++)
@@ -906,7 +901,7 @@ void RtlJaguar2Device::power_down_locked() {
  * powered too. Best effort: the adapter may be gone, and a failed write is
  * not reported (the HAL's sequence does not check them either). */
 void RtlJaguar2Device::usb_power_down() {
-  if (!_device.is_usb() || !_power_on_tried ||
+  if (!(_device.is_usb() || _device.is_sdio()) || !_power_on_tried ||
       !_cfg.tuning.teardown_power_down)
     return;
   try {
@@ -1322,16 +1317,50 @@ void RtlJaguar2Device::FastSetBandwidth(ChannelWidth_t bw) {
                                     .ChannelWidth = bw});
 }
 
+void RtlJaguar2Device::cfo_tick() {
+  std::lock_guard<std::mutex> lk(_reg_mu);
+  const int cap = _xtal_cap;
+  if (cap < 0 || g_devourer_should_stop)
+    return;
+  const int nc = _cfo->tick(cap, _channel);
+  if (nc < 0) {
+    if (_cfo->measured())
+      DVR_DEBUG(_logger, "Jaguar2 cfo.track: tail {:.0f} xtal_cap 0x{:02x} hold",
+                _cfo->offset(), cap);
+    return;
+  }
+  bool ok = false;
+  try {
+    ok = _hal.write_crystal_cap(static_cast<uint8_t>(nc));
+  } catch (...) { /* a gone chip ends the RX loop by itself */
+  }
+  _cfo->applied(ok);
+  if (!ok) {
+    _logger->warn("Jaguar2 cfo.track: write of xtal_cap 0x{:02x} failed", nc);
+    return;
+  }
+  _xtal_cap = nc;
+  if (_cfo->searching())
+    _logger->info("Jaguar2 cfo.track: nothing heard, look at xtal_cap=0x{:02x}",
+                  nc);
+  else
+    _logger->info("Jaguar2 cfo.track: tail {:.0f} xtal_cap 0x{:02x} -> 0x{:02x}",
+                  _cfo->offset(), cap, nc);
+}
+
+uint8_t RtlJaguar2Device::xtal_cap_factory() {
+  const uint8_t v = _hal.efuse_logical_byte(0xB9);
+  return v == 0xFF ? 0x20 : static_cast<uint8_t>(v & 0x3F);
+}
+
 int RtlJaguar2Device::SetXtalCap(int cap) {
   /* hal_set_crystal_cap (8822B/8821C): the 6-bit trim goes into 0x24[30:25]
    * AND 0x28[6:1] (Xo and Xi legs). cap < 0 reverts to the efuse default
    * (0xB9; 0x20 when unprogrammed). */
-  uint8_t def = _hal.efuse_logical_byte(0xB9);
-  if (def == 0xFF)
-    def = 0x20;
-  uint8_t c = cap < 0 ? def : static_cast<uint8_t>(cap & 0x3F);
-  _device.phy_set_bb_reg(0x0024, 0x7E000000, c);
-  _device.phy_set_bb_reg(0x0028, 0x0000007E, c);
+  const uint8_t c = cap < 0 ? xtal_cap_factory() : static_cast<uint8_t>(cap & 0x3F);
+  std::lock_guard<std::mutex> lk(_reg_mu); /* against the CFO tracker */
+  if (!_hal.write_crystal_cap(c))
+    _logger->warn("Jaguar2: the crystal-cap write did not take");
   _xtal_cap = c;
   _logger->info("Jaguar2: crystal-cap set to 0x{:02x}{}", c,
                 cap < 0 ? " (efuse default)" : "");
@@ -1545,7 +1574,8 @@ devourer::AdapterCaps RtlJaguar2Device::GetAdapterCaps() {
   devourer::AdapterCaps c;
   c.supported = true;
   c.generation = devourer::ChipGeneration::Jaguar2;
-  c.transport = _device.is_usb() ? "usb" : "pcie";
+  c.transport =
+      _device.is_usb() ? "usb" : (_device.is_sdio() ? "sdio" : "pcie");
   c.tx = GetTxCaps();
   c.txpwr = GetTxPowerCaps();
   const uint8_t chains = _variant == jaguar2::ChipVariant::C8821C ? 1 : 2;
@@ -1709,6 +1739,13 @@ void RtlJaguar2Device::apply_ac_tx_queue_knobs() {
  * init_trx_cfg writes (BE/BK -> LOW, VI/VO -> NORMAL, the rest -> HIGH), as
  * Jaguar3 routes, so queue and endpoint agree. */
 uint8_t RtlJaguar2Device::tx_ep_for(const uint8_t *txdesc) const {
+  if (_device.is_sdio()) {
+    /* SDIO: the TX FIFO of the frame's queue, always — the queue map is the
+     * chip's, not an option. */
+    bool ok = false;
+    return static_cast<uint8_t>(
+        jaguar2::sdio_fifo_for_qsel_8821c(txdesc[0x05] & 0x1f, ok));
+  }
   if (!_cfg.tx.data_on_be || !ac_queue_ok())
     return _device.first_bulk_out_ep();
   switch (txdesc[0x05] & 0x1f) { /* QSEL: dword1 [12:8], SET_TX_DESC_QSEL_8822B */
@@ -1740,6 +1777,23 @@ bool RtlJaguar2Device::send_packet(const uint8_t *packet, size_t length) {
       jaguar2::TXDESC_SIZE_8822B + static_cast<size_t>(pkt_offset) * 8 + frame_len, 0);
   if (build_tx_block(packet, length, usb_frame.data(), pkt_offset) == 0)
     return false;
+  if (_device.is_sdio()) {
+    std::lock_guard<std::mutex> lk(_sdio_tx_mu);
+    if (!sdio_tx_admit_locked(usb_frame[0x05] & 0x1f, usb_frame.size()))
+      return false;
+    const int sent = _device.bulk_send_data_sync_ep(
+        tx_ep_for(usb_frame.data()), usb_frame.data(), usb_frame.size(), 100);
+    if (sent != static_cast<int>(usb_frame.size())) {
+      /* Whether a refused write took pages is unknowable from here; drop
+       * the shadow so the next frame asks the chip. */
+      _sdio_fs = {};
+      return false;
+    }
+    if (_sdio_tx_submits.fetch_add(1) == 0)
+      _logger->info("Jaguar2 SDIO: first TX accepted: FIFO={} bytes={}",
+                    tx_ep_for(usb_frame.data()), sent);
+    return true;
+  }
   int rc = _device.bulk_send_data_sync_ep(tx_ep_for(usb_frame.data()),
                                      usb_frame.data(), usb_frame.size(),
                                      /*timeout_ms=*/20);
@@ -1749,6 +1803,65 @@ bool RtlJaguar2Device::send_packet(const uint8_t *packet, size_t length) {
    * registers are programmed the chip NAKs every frame and the caller backs
    * off, so logging here would flood exactly then. */
   return rc == static_cast<int>(usb_frame.size());
+}
+
+/* tx_allowed_sdio_8821c for one frame. The shadow is debited per frame and
+ * re-read from the chip only when it says there is no room: pages from the
+ * 12 bytes at REG_SDIO_FREE_TXPG, and, when it is the OQT that is short, the
+ * OQT dword (plus REG_TXPKT_EMPTY while every AC entry is free). A full FIFO
+ * is polled back to back for up to the 100 ms the USB path gives a NAKing
+ * endpoint; the read is itself the wait. Caller holds _sdio_tx_mu. */
+bool RtlJaguar2Device::sdio_tx_admit_locked(uint8_t qsel, size_t block_bytes) {
+  if (jaguar2::sdio_qsel_is_exempt_8821c(qsel))
+    return true;
+  bool qsel_ok = false;
+  const jaguar2::SdioTxFifo8821c fifo =
+      jaguar2::sdio_fifo_for_qsel_8821c(qsel, qsel_ok);
+  if (!qsel_ok) {
+    _logger->error("Jaguar2 SDIO TX: QSEL 0x{:02x} has no queue mapping", qsel);
+    return false;
+  }
+  const uint32_t pages = jaguar2::sdio_tx_pages_8821c(block_bytes);
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  constexpr unsigned kPollsPerSleep = 127;
+  unsigned polls = 0;
+  for (;;) {
+    if (_sdio_fs.pages_fit(fifo, pages)) {
+      if (_sdio_fs.oqt_take(qsel)) {
+        _sdio_fs.debit(fifo, pages);
+        return true;
+      }
+      const uint32_t oqt = _device.rtw_read32_wide(0x10250028u);
+      const uint8_t empty = jaguar2::SdioFreeSpace8821c::oqt_wants_empty(oqt)
+                                ? _device.rtw_read8(0x041A)
+                                : uint8_t{0};
+      _sdio_fs.load_oqt(oqt, empty);
+      if (_sdio_fs.oqt_take(qsel)) {
+        _sdio_fs.debit(fifo, pages);
+        return true;
+      }
+    } else {
+      uint8_t raw[12] = {};
+      if (!_device.read_bytes_wide(0x10250020u, raw, sizeof(raw)))
+        return false;
+      _sdio_fs.load_free_pages(raw);
+      if (_sdio_fs.pages_fit(fifo, pages) && _sdio_fs.oqt_take(qsel)) {
+        _sdio_fs.debit(fifo, pages);
+        return true;
+      }
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      if (_sdio_tx_full.fetch_add(1) < 4)
+        _logger->warn("Jaguar2 SDIO TX: no room for {} pages (queue {} pub {} "
+                      "oqt ac/non-ac {}/{})",
+                      pages, _sdio_fs.queue(fifo), _sdio_fs.pub,
+                      _sdio_fs.ac_oqt, _sdio_fs.non_ac_oqt);
+      return false;
+    }
+    if (++polls % kPollsPerSleep == 0)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
 }
 
 size_t RtlJaguar2Device::send_packets(const TxPacketView *pkts, size_t count) {

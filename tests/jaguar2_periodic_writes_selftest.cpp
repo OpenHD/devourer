@@ -218,6 +218,13 @@ void thermal_values(const std::shared_ptr<Logger> &logger) {
 /* Channel changes with one write gone wrong, each in turn: every register, RF
  * included, must end as without it. */
 void channel(const std::shared_ptr<Logger> &logger) {
+  using jaguar2::HalJaguar2;
+  CHECK(HalJaguar2::bb_sub_channel(0, 1) == 0);
+  CHECK(HalJaguar2::bb_sub_channel(1, 0) == 0);
+  CHECK(HalJaguar2::bb_sub_channel(1, 3) == 0);
+  constexpr uint8_t sc80[] = {0, 4, 2, 1, 3, 0};
+  for (uint8_t i = 0; i < sizeof(sc80); ++i)
+    CHECK(HalJaguar2::bb_sub_channel(2, i) == sc80[i]);
   // Exercise both OpenHD primary offsets with the same write faults as 20 MHz.
   struct Tune {
     uint8_t channel, width, offset, primary_sc;
@@ -243,7 +250,7 @@ void channel(const std::shared_ptr<Logger> &logger) {
       hal.set_channel_bw(tune.channel, tune.width, 0, tune.offset);
       if (tune.width == 1) {
         CHECK((regs->get(0x8ac, 4) & 0x3fu) == ((tune.primary_sc << 2) | 1u));
-        CHECK(((regs->get(0xa00, 4) >> 4) & 1u) == (tune.offset == 1));
+        CHECK(((regs->get(0xa00, 4) >> 4) & 1u) == (tune.primary_sc == 1));
       }
       if (wrong < 0) {
         right = regs->mem;

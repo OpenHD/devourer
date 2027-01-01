@@ -992,6 +992,20 @@ void HalJaguar2::bb_reset() {
   _device.rtw_write32(0x0, r0 | (1u << 16));
 }
 
+/* The baseband's sub-channel field (0x8ac[5:2], and the CCK bit 0xa00[4])
+ * takes the vendor's VHT_DATA_SC numbering, which is not the position order
+ * the API's primary_ch_idx uses: 20-in-80 UPPER 1, LOWER 2, UPPERST 3,
+ * LOWEST 4 (get_pri_ch_id), and for 40 MHz UPPER 1, LOWER 2. */
+uint8_t HalJaguar2::bb_sub_channel(uint8_t bw, uint8_t primary_ch_idx) {
+  if (bw == 1)
+    return primary_ch_idx == 1 ? 2 : primary_ch_idx == 2 ? 1 : 0;
+  if (bw == 2) {
+    static const uint8_t sc80[5] = {0, 4, 2, 1, 3};
+    return sc80[primary_ch_idx <= 4 ? primary_ch_idx : 0];
+  }
+  return 0;
+}
+
 /* Central channel of the wide channel; `channel` is the primary 20 MHz channel
  * and primary_ch_idx its position. 20 MHz: central = primary. 40 MHz:
  * primary_ch_idx 1(lower)/2(upper) -> ±2. 80 MHz: 1..4 -> +6/+2/-2/-6. (The
@@ -1142,14 +1156,12 @@ void HalJaguar2::set_channel_bw(uint8_t channel, uint8_t bw, uint8_t rfe_type,
     _nb_clock = v8ac & kNbClock;
     _nb_clock_kept = true;
   }
-  const uint8_t sub = static_cast<uint8_t>((primary_ch_idx & 0xf) << 2);
+  const uint8_t sc = bb_sub_channel(bw, primary_ch_idx);
+  const uint8_t sub = static_cast<uint8_t>((sc & 0xf) << 2);
   if (bw == 1) { /* 40 MHz */
-    bb_update(0x0a00, 1u << 4, primary_ch_idx == 1 ? 1 : 0);
+    bb_update(0x0a00, 1u << 4, sc == 1 ? 1 : 0);
     v8ac &= 0xFF3FF300;
-    // The public offset is lower=1 / upper=2; the PHY uses
-    // VHT_DATA_SC codes lower=2 / upper=1 for its primary 20 MHz.
-    const uint8_t primary_sc = primary_ch_idx == 1 ? 2 : 1;
-    v8ac |= ((primary_sc << 2) | 0x1u); /* CHANNEL_WIDTH_40 = 1 */
+    v8ac |= (sub | 0x1u); /* CHANNEL_WIDTH_40 = 1 */
     bb_update(0x08ac, 0xffffffff, v8ac, true);
     bb_update(0x08c4, (1u << 30), 0x1, true);
     rf18 &= ~((1u << 11) | (1u << 10));
@@ -2234,10 +2246,11 @@ void HalJaguar2::set_channel_bw_8821c(uint8_t channel, uint8_t bw,
   /* --- config_phydm_switch_bandwidth_8821c --- */
   rf18 = rf_read(0, 0x18);
   if (bw == 1) { /* 40 MHz */
-    _device.phy_set_bb_reg(0x0a00, (1u << 4), primary_ch_idx == 1 ? 1 : 0);
+    const uint8_t sc = bb_sub_channel(bw, primary_ch_idx);
+    _device.phy_set_bb_reg(0x0a00, (1u << 4), sc == 1 ? 1 : 0);
     uint32_t v8ac = _device.rtw_read32(0x08ac);
     v8ac &= 0xff3ff300;
-    v8ac |= (static_cast<uint32_t>((primary_ch_idx & 0xf) << 2) | 0x20020000u |
+    v8ac |= (static_cast<uint32_t>((sc & 0xf) << 2) | 0x20020000u |
              0x1u);
     _device.phy_set_bb_reg(0x08ac, 0xffffffff, v8ac);
     _device.phy_set_bb_reg(0x08c4, (1u << 30), 0x1);
@@ -2246,7 +2259,9 @@ void HalJaguar2::set_channel_bw_8821c(uint8_t channel, uint8_t bw,
   } else if (bw == 2) { /* 80 MHz */
     uint32_t v8ac = _device.rtw_read32(0x08ac);
     v8ac &= 0xfcffcf00;
-    v8ac |= (static_cast<uint32_t>((primary_ch_idx & 0xf) << 2) | 0x40040000u |
+    v8ac |= (static_cast<uint32_t>((bb_sub_channel(bw, primary_ch_idx) & 0xf)
+                                   << 2) |
+             0x40040000u |
              0x2u);
     _device.phy_set_bb_reg(0x08ac, 0xffffffff, v8ac);
     _device.phy_set_bb_reg(0x08c4, (1u << 30), 0x1);

@@ -25,6 +25,11 @@ public:
              ChipVariant variant = ChipVariant::C8822B,
              const devourer::DeviceConfig &cfg = {});
 
+  /* API primary_ch_idx (the primary's position in the wide channel: 40 MHz
+   * 1 lower / 2 upper, 80 MHz 1..4 lowest..highest) -> the value the
+   * baseband's sub-channel field takes. bw: 1 = 40 MHz, 2 = 80 MHz. */
+  static uint8_t bb_sub_channel(uint8_t bw, uint8_t primary_ch_idx);
+
   /* Card-enable power sequence (card-disable -> card-emulation -> active),
    * transcribed from halmac card_en_flow_8822b (USB/ALL entries). Runs
    * power_off() first so the MAC is reset from any prior (kernel-left) state. */
